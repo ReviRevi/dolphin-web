@@ -3,6 +3,10 @@
 
 #include "VideoCommon/TextureCacheBase.h"
 
+#ifdef __EMSCRIPTEN__
+#include "Common/GL/GLUtil.h"
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -2163,6 +2167,17 @@ void TextureCacheBase::CopyRenderTargetToTexture(
     float gamma, bool clamp_top, bool clamp_bottom,
     const CopyFilterCoefficients::Values& filter_coefficients)
 {
+  WEBGL_STAT(efb_copies, 1);
+#ifdef __EMSCRIPTEN__
+  if (WebGLTraceActive())
+  {
+    const std::string line = fmt::format(
+        "efbcopy dst={:08x} fmt={} {}x{} depth={} src=({},{})-({},{}) intensity={} half={} pe={:08x}",
+        dstAddr, static_cast<int>(dstFormat), width, height, is_depth_copy, srcRect.left,
+        srcRect.top, srcRect.right, srcRect.bottom, isIntensity, scaleByHalf, bpmem.zcontrol.hex);
+    WebGLTrace(line.c_str());
+  }
+#endif
   // Emulation methods:
   //
   // - EFB to RAM:

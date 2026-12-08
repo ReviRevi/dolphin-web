@@ -1,4 +1,9 @@
 #include <libretro.h>
+#include <mutex>
+#include <vector>
+#ifdef __EMSCRIPTEN__
+#include <emscripten/threading.h>
+#endif
 #include "Audio.h"
 #include "Common/Logging/Log.h"
 #include "Common/Thread.h"
@@ -12,6 +17,37 @@ namespace Libretro
 namespace Audio
 {
 retro_audio_sample_batch_t batch_cb = nullptr;
+
+#ifdef __EMSCRIPTEN__
+// In dual-core mode the CPU thread (a web worker) produces the samples, but the
+// frontend's audio driver is JavaScript bound to the page's main thread. Samples
+// produced off the main thread are queued and handed over by retro_run.
+static std::mutex s_pending_mutex;
+static std::vector<s16> s_pending;
+static size_t Push(const s16* data, size_t frames)
+{
+  if (emscripten_is_main_runtime_thread())
+    return batch_cb(data, frames);
+  std::lock_guard lock(s_pending_mutex);
+  s_pending.insert(s_pending.end(), data, data + frames * 2);
+  return frames;
+}
+void DrainPendingAudio()
+{
+  std::vector<s16> samples;
+  {
+    std::lock_guard lock(s_pending_mutex);
+    samples.swap(s_pending);
+  }
+  if (batch_cb && !samples.empty())
+    batch_cb(samples.data(), samples.size() / 2);
+}
+#else
+static size_t Push(const s16* data, size_t frames)
+{
+  return batch_cb(data, frames);
+}
+#endif
 
 static std::atomic<bool> g_buf_support{false};
 static std::atomic<unsigned> g_buf_occupancy{0};
@@ -176,20 +212,20 @@ void Stream::Update(unsigned int num_samples)
 
   // First push the minimum threshold block
   m_mixer->Mix(m_buffer, MIN_SAMPLES);
-  batch_cb(m_buffer, MIN_SAMPLES);
+  Push(m_buffer, MIN_SAMPLES);
   avail -= MIN_SAMPLES;
 
   // Then push any remaining in MAX_SAMPLES chunks
   while (avail > MAX_SAMPLES)
   {
     m_mixer->Mix(m_buffer, MAX_SAMPLES);
-    batch_cb(m_buffer, MAX_SAMPLES);
+    Push(m_buffer, MAX_SAMPLES);
     avail -= MAX_SAMPLES;
   }
   if (avail)
   {
     m_mixer->Mix(m_buffer, avail);
-    batch_cb(m_buffer, avail);
+    Push(m_buffer, avail);
   }
 }
 
@@ -208,14 +244,14 @@ void Stream::MixAndPush(unsigned int num_samples)
   while (avail >= MAX_SAMPLES)
   {
     m_mixer->Mix(m_buffer, MAX_SAMPLES);
-    batch_cb(m_buffer, MAX_SAMPLES);
+    Push(m_buffer, MAX_SAMPLES);
     avail -= MAX_SAMPLES;
   }
   
   if (avail >= MIN_SAMPLES)
   {
     m_mixer->Mix(m_buffer, avail);
-    batch_cb(m_buffer, avail);
+    Push(m_buffer, avail);
   }
   else if (avail > 0)
   {
@@ -226,6 +262,13 @@ void Stream::MixAndPush(unsigned int num_samples)
 // Per frame sync: each field's samples go to the frontend from the CPU thread as the field ends,
 void Stream::NewField()
 {
+#ifdef __EMSCRIPTEN__
+  // Dual core: the CPU thread is a worker; retro_run mixes the frame's samples
+  // on the main thread instead (one frame per retro_run, so the frontend gets
+  // an even stream rather than bursts).
+  if (!emscripten_is_main_runtime_thread())
+    return;
+#endif
   PushAudioForFrame();
 }
 
@@ -286,7 +329,7 @@ void Stream::ProcessCallBack()
     // Use frame time to decide how much to push
     unsigned to_mix = GetSamplesForFrame(m_sample_rate);
     m_mixer->Mix(m_buffer, to_mix);
-    batch_cb(m_buffer, to_mix);
+    Push(m_buffer, to_mix);
 
     return;
   }
@@ -295,7 +338,7 @@ void Stream::ProcessCallBack()
   // Clamp to sane range
   to_mix = std::clamp(to_mix, MIN_SAMPLES, MAX_SAMPLES);
   m_mixer->Mix(m_buffer, to_mix);
-  batch_cb(m_buffer, to_mix);
+  Push(m_buffer, to_mix);
 }
 } // namespace Audio
 

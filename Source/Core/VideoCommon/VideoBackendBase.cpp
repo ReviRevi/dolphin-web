@@ -31,6 +31,9 @@
 #include "VideoBackends/D3D12/VideoBackend.h"
 #endif
 #include "VideoBackends/Null/VideoBackend.h"
+#ifdef __EMSCRIPTEN__
+#include "VideoBackends/WebGPU/WGPUBackend.h"
+#endif
 #ifdef HAS_OPENGL
 #include "VideoBackends/OGL/VideoBackend.h"
 #include "VideoBackends/Software/VideoBackend.h"
@@ -228,6 +231,9 @@ const std::vector<std::unique_ptr<VideoBackendBase>>& VideoBackendBase::GetAvail
 #endif
 #ifdef HAS_OPENGL
     backends.push_back(std::make_unique<SW::VideoSoftware>());
+#endif
+#ifdef __EMSCRIPTEN__
+    backends.push_back(std::make_unique<WGPU::VideoBackend>());
 #endif
     backends.push_back(std::make_unique<Null::VideoBackend>());
 

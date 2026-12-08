@@ -519,6 +519,8 @@ add_library(core
   PowerPC/CachedInterpreter/CachedInterpreterBlockCache.h
   PowerPC/CachedInterpreter/CachedInterpreterEmitter.cpp
   PowerPC/CachedInterpreter/CachedInterpreterEmitter.h
+  PowerPC/CachedInterpreter/CachedInterpreterWasm.cpp
+  PowerPC/CachedInterpreter/WasmEmitter.h
   PowerPC/ConditionRegister.cpp
   PowerPC/ConditionRegister.h
   PowerPC/Expression.cpp
@@ -695,6 +697,7 @@ PUBLIC
   videonull
   videoogl
   videosoftware
+  $<$<BOOL:${EMSCRIPTEN}>:videowebgpu>
 
 PRIVATE
   FatFs

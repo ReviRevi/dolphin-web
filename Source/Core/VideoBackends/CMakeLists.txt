@@ -1,6 +1,9 @@
 add_subdirectory(OGL)
 add_subdirectory(Null)
 add_subdirectory(Software)
+if(EMSCRIPTEN)
+  add_subdirectory(WebGPU)
+endif()
 
 if(WIN32)
   add_subdirectory(D3DCommon)

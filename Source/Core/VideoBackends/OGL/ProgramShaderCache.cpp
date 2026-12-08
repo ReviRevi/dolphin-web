@@ -17,6 +17,9 @@
 #include "Common/FileUtil.h"
 #include "Common/GL/GLContext.h"
 #include "Common/GL/GLUtil.h"
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 #include "Common/Logging/Log.h"
 #include "Common/MsgHandler.h"
 #include "Common/Version.h"
@@ -93,6 +96,7 @@ void SHADER::SetProgramVariables()
 
   // To set uniform blocks/uniforms, the program must be active. We restore the
   // current binding at the end of this method to maintain the invariant.
+  WEBGL_STAT(program_binds, 1);
   glUseProgram(glprogid);
 
   // Bind UBO and texture samplers
@@ -132,7 +136,11 @@ void SHADER::SetProgramBindings(bool is_compute)
   }
   if (!is_compute)
   {
+#ifndef __EMSCRIPTEN__  // WebGL: output indices are in the shader (layout index)
     if (g_backend_info.bSupportsDualSourceBlend)
+#else
+    if (false)
+#endif
     {
       // So we do support extended blending
       // So we need to set a few more things here.
@@ -167,7 +175,8 @@ void SHADER::Bind() const
   if (CurrentProgram != glprogid)
   {
     INCSTAT(g_stats.this_frame.num_shader_changes);
-    glUseProgram(glprogid);
+    WEBGL_STAT(program_binds, 1);
+  glUseProgram(glprogid);
     CurrentProgram = glprogid;
   }
 }
@@ -221,12 +230,116 @@ u32 ProgramShaderCache::GetUniformBufferAlignment()
   return s_ubo_align;
 }
 
+#ifdef __EMSCRIPTEN__
+// WebGL: GX constants live in one persistent buffer that stays bound, and only
+// the sections that changed are uploaded. Re-uploading all of them (~6.6 KB)
+// and re-binding 4 ranges for every draw was the bulk of the per-draw cost in
+// Chrome's GPU process (Mario Superstar Baseball: ~800 draws a frame).
+// DOLPHIN_GL_UBO_PARTIAL=0 goes back to the stream-buffer path.
+static GLuint s_webgl_ubo = 0;
+static bool s_webgl_ubo_bound = false;  // binding points 1, 2, 4 point at it
+static bool s_webgl_ubo_valid = false;  // its contents are current
+static void WebGLInvalidateUBO()
+{
+  s_webgl_ubo_bound = false;
+  s_webgl_ubo_valid = false;
+}
+#endif
+
 void ProgramShaderCache::UploadConstants()
 {
   auto& system = Core::System::GetInstance();
   auto& pixel_shader_manager = system.GetPixelShaderManager();
   auto& vertex_shader_manager = system.GetVertexShaderManager();
   auto& geometry_shader_manager = system.GetGeometryShaderManager();
+#ifdef __EMSCRIPTEN__
+  static const bool partial = WebGLDebugFlag("DOLPHIN_GL_UBO_PARTIAL", 1) != 0;
+  if (partial && pixel_shader_manager.custom_constants.empty())
+  {
+    const u32 ps_size = sizeof(PixelShaderConstants);
+    const u32 vs_size = sizeof(VertexShaderConstants);
+    const u32 gs_size = sizeof(GeometryShaderConstants);
+    const u32 vs_offset = Common::AlignUp(ps_size, s_ubo_align);
+    const u32 gs_offset = vs_offset + Common::AlignUp(vs_size, s_ubo_align);
+    if (!s_webgl_ubo)
+    {
+      glGenBuffers(1, &s_webgl_ubo);
+      glBindBuffer(GL_UNIFORM_BUFFER, s_webgl_ubo);
+      glBufferData(GL_UNIFORM_BUFFER, gs_offset + gs_size, nullptr, GL_DYNAMIC_DRAW);
+      s_webgl_ubo_valid = false;
+    }
+    const bool full = !s_webgl_ubo_valid;
+    const bool ps = full || pixel_shader_manager.dirty;
+    const bool vs = full || vertex_shader_manager.dirty;
+    const bool gs = full || geometry_shader_manager.dirty;
+    // "Dirty" sections often differ in a few values (one matrix, one colour):
+    // compare with what the buffer holds (shadow copy) and upload only the
+    // changed spans, merged when they're close together.
+    static std::vector<u8> shadow;
+    shadow.resize(gs_offset + gs_size);
+    bool bound = false;
+    u32 uploads = 0, bytes = 0;
+    auto sync = [&](u32 offset, const void* data, u32 size) {
+      const u8* src = static_cast<const u8*>(data);
+      u8* old = shadow.data() + offset;
+      constexpr u32 GRAIN = 16;  // one vec4
+      // One upload per section at most (first to last changed vec4): in
+      // Chrome the cost is per call, not per byte.
+      const u32 MERGE = size;
+      u32 i = 0;
+      while (i < size)
+      {
+        if (!full && std::memcmp(src + i, old + i, std::min(GRAIN, size - i)) == 0)
+        {
+          i += GRAIN;
+          continue;
+        }
+        u32 end = i + GRAIN, last_diff = end;
+        while (end < size && (full || end - last_diff < MERGE))
+        {
+          const u32 n = std::min(GRAIN, size - end);
+          if (full || std::memcmp(src + end, old + end, n) != 0)
+            last_diff = end + n;
+          end += n;
+        }
+        end = std::min(last_diff, size);
+        if (!bound)
+        {
+          glBindBuffer(GL_UNIFORM_BUFFER, s_webgl_ubo);
+          bound = true;
+        }
+        glBufferSubData(GL_UNIFORM_BUFFER, offset + i, end - i, src + i);
+        std::memcpy(old + i, src + i, end - i);
+        uploads++;
+        bytes += end - i;
+        i = end;
+      }
+    };
+    if (ps)
+      sync(0, &pixel_shader_manager.constants, ps_size);
+    if (vs)
+      sync(vs_offset, &vertex_shader_manager.constants, vs_size);
+    if (gs)
+      sync(gs_offset, &geometry_shader_manager.constants, gs_size);
+    WEBGL_STAT(buffer_uploads, uploads);
+    WEBGL_STAT(buffer_kb, (bytes + 512) >> 10);
+    s_webgl_ubo_valid = true;
+    if (!s_webgl_ubo_bound)
+    {
+      glBindBufferRange(GL_UNIFORM_BUFFER, 1, s_webgl_ubo, 0, ps_size);
+      glBindBufferRange(GL_UNIFORM_BUFFER, 2, s_webgl_ubo, vs_offset, vs_size);
+      glBindBufferRange(GL_UNIFORM_BUFFER, 4, s_webgl_ubo, gs_offset, gs_size);
+      s_webgl_ubo_bound = true;
+    }
+    pixel_shader_manager.dirty = false;
+    vertex_shader_manager.dirty = false;
+    geometry_shader_manager.dirty = false;
+    pixel_shader_manager.custom_constants_dirty = false;
+    return;
+  }
+  // stream-buffer path below rebinds everything: re-upload all next time
+  WebGLInvalidateUBO();
+#endif
   if (pixel_shader_manager.dirty || vertex_shader_manager.dirty || geometry_shader_manager.dirty ||
       pixel_shader_manager.custom_constants_dirty)
   {
@@ -289,6 +402,9 @@ void ProgramShaderCache::UploadConstants(const void* data, u32 data_size)
   // bind the same sub-buffer to all stages
   for (u32 index = 1; index <= 4; index++)
     glBindBufferRange(GL_UNIFORM_BUFFER, index, s_buffer->m_buffer, buffer.second, data_size);
+#ifdef __EMSCRIPTEN__
+  s_webgl_ubo_bound = false;  // the GX constants buffer must be bound again
+#endif
 
   ADDSTAT(g_stats.this_frame.bytes_uniform_streamed, data_size);
 }
@@ -312,6 +428,7 @@ bool ProgramShaderCache::CompileComputeShader(SHADER& shader, std::string_view c
   glAttachShader(shader.glprogid, shader_id);
   shader.SetProgramBindings(true);
   glLinkProgram(shader.glprogid);
+  WEBGL_STAT(program_links, 1);
 
   // original shaders aren't needed any more
   glDeleteShader(shader_id);
@@ -342,6 +459,7 @@ GLuint ProgramShaderCache::CompileSingleShader(GLenum type, std::string_view cod
 
   glShaderSource(result, num_strings, src.data(), src_sizes.data());
   glCompileShader(result);
+  WEBGL_STAT(shader_compiles, 1);
 
   if (!CheckShaderCompileResult(result, type, code))
   {
@@ -352,6 +470,23 @@ GLuint ProgramShaderCache::CompileSingleShader(GLenum type, std::string_view cod
 
   return result;
 }
+
+#ifdef __EMSCRIPTEN__
+// Failed shaders make Dolphin skip those draws silently (no WebGL error), so
+// put them in the browser console with their source.
+EM_JS(void, dolphin_report_bad_shader, (const char* what, const char* log, const char* src,
+                                        int src_len), {
+  try {
+    var w = UTF8ToString(what >>> 0), l = UTF8ToString(log >>> 0), s = UTF8ToString(src >>> 0, src_len);
+    console.error("[dolphin shader] " + w + " failed:\n" + l);
+    console.groupCollapsed("[dolphin shader] source (" + w + ")");
+    console.log(s);
+    console.groupEnd();
+    Module.dolphinBadShaders = Module.dolphinBadShaders || [];
+    if (Module.dolphinBadShaders.length < 20) Module.dolphinBadShaders.push({ what: w, log: l, source: s });
+  } catch (e) {}
+});
+#endif
 
 bool ProgramShaderCache::CheckShaderCompileResult(GLuint id, GLenum type, std::string_view code)
 {
@@ -385,6 +520,13 @@ bool ProgramShaderCache::CheckShaderCompileResult(GLuint id, GLenum type, std::s
     if (compileStatus != GL_TRUE)
     {
       ERROR_LOG_FMT(VIDEO, "{} failed compilation:\n{}", prefix, info_log);
+#ifdef __EMSCRIPTEN__
+      {
+        WEBGL_STAT(shader_failures, 1);
+        const std::string src = s_glsl_header + std::string(code);
+        dolphin_report_bad_shader(prefix, info_log.c_str(), src.data(), static_cast<int>(src.size()));
+      }
+#endif
 
       std::string filename = VideoBackendBase::BadShaderFilename(prefix, num_failures++);
       std::ofstream file;
@@ -424,6 +566,14 @@ bool ProgramShaderCache::CheckProgramLinkResult(GLuint id, std::string_view vcod
     if (linkStatus != GL_TRUE)
     {
       ERROR_LOG_FMT(VIDEO, "Program failed linking:\n{}", info_log);
+#ifdef __EMSCRIPTEN__
+      {
+        WEBGL_STAT(shader_failures, 1);
+        const std::string src = std::string(vcode) + "\n//----\n" + std::string(pcode);
+        dolphin_report_bad_shader("program link", info_log.c_str(), src.data(),
+                                  static_cast<int>(src.size()));
+      }
+#endif
       std::string filename = VideoBackendBase::BadShaderFilename("p", num_failures++);
       std::ofstream file;
       File::OpenFStream(file, filename, std::ios_base::out);
@@ -480,6 +630,12 @@ void ProgramShaderCache::Init()
 void ProgramShaderCache::Shutdown()
 {
   s_buffer.reset();
+#ifdef __EMSCRIPTEN__
+  if (s_webgl_ubo)
+    glDeleteBuffers(1, &s_webgl_ubo);
+  s_webgl_ubo = 0;
+  WebGLInvalidateUBO();
+#endif
 
   glBindVertexArray(0);
   glDeleteBuffers(1, &s_attributeless_VBO);
@@ -621,6 +777,7 @@ PipelineProgram* ProgramShaderCache::GetPipelineProgram(const GLVertexFormat* ve
     // Link program.
     prog->shader.SetProgramBindings(false);
     glLinkProgram(prog->shader.glprogid);
+    WEBGL_STAT(program_links, 1);
 
     // Restore VAO binding after linking.
     if (!s_is_shared_context && vao != s_last_VAO)
@@ -692,6 +849,11 @@ void ProgramShaderCache::CreateHeader()
     SupportedESPointSize = "";
     break;
   }
+#ifdef __EMSCRIPTEN__
+  // WEBGL_clip_cull_distance: gl_ClipDistance for the depth-clamp path.
+  if (g_webgl_clip_distance)
+    SupportedESPointSize += "\n#extension GL_ANGLE_clip_cull_distance : enable";
+#endif
 
   switch (g_ogl_config.SupportedESTextureBuffer)
   {
@@ -747,6 +909,11 @@ void ProgramShaderCache::CreateHeader()
       g_ogl_config.SupportedMultisampleTexStorage != MultisampleTexStorageType::TexStorageNone;
 
   std::string binding_layout;
+#ifdef __EMSCRIPTEN__
+  // WebGL has no glBindFragDataLocationIndexed: dual-source outputs need
+  // layout(location, index) in the shader (WEBGL_blend_func_extended).
+  const bool webgl_dual_src = is_glsles && g_backend_info.bSupportsDualSourceBlend;
+#endif
   if (g_backend_info.bSupportsBindingLayout)
   {
     if (g_ogl_config.bSupportsExplicitLayoutInShader)
@@ -786,6 +953,19 @@ void ProgramShaderCache::CreateHeader()
                      "#define IMAGE_BINDING(format, x) layout(format)\n";
   }
 
+#ifdef __EMSCRIPTEN__
+  if (webgl_dual_src)
+  {
+    const std::string empty = "#define FRAGMENT_OUTPUT_LOCATION_INDEXED(x, y)\n";
+    const auto pos = binding_layout.find(empty);
+    if (pos != std::string::npos)
+    {
+      binding_layout.replace(pos, empty.size(),
+                             "#define FRAGMENT_OUTPUT_LOCATION_INDEXED(x, y) layout(location = x, "
+                             "index = y)\n");
+    }
+  }
+#endif
   // TODO: actually define this if using 'bSupportsExplicitLayoutInShader'
   const std::string varying_location = "#define VARYING_LOCATION(x)\n";
 
@@ -936,8 +1116,13 @@ bool SharedContextAsyncShaderCompiler::WorkerThreadInitWorkerThread(void* param)
     glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
   if (g_backend_info.bSupportsDepthClamp)
   {
-    glEnable(GL_CLIP_DISTANCE0);
-    glEnable(GL_CLIP_DISTANCE1);
+#ifdef __EMSCRIPTEN__
+    if (g_webgl_clip_distance)
+#endif
+    {
+      glEnable(GL_CLIP_DISTANCE0);
+      glEnable(GL_CLIP_DISTANCE1);
+    }
     glEnable(GL_DEPTH_CLAMP);
   }
   if (g_backend_info.bSupportsPrimitiveRestart)

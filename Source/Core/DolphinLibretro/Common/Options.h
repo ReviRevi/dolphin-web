@@ -233,6 +233,7 @@ namespace sysconf {
   constexpr const char PAL60[] = "dolphin_pal60";
   constexpr const char SENSOR_BAR_POSITION[] = "dolphin_sensor_bar_position";
   constexpr const char ENABLE_RUMBLE[] = "dolphin_enable_rumble";
+  constexpr const char GC_CAMERA_X[] = "dolphin_gc_camera_x";
   constexpr const char WIIMOTE_CONTINUOUS_SCANNING[] = "dolphin_wiimote_continuous_scanning";
   constexpr const char ALT_GC_PORTS_ON_WII[] = "dolphin_alt_gc_ports_on_wii";
   constexpr const char WII_SPEAK_ENABLE[] = "dolphin_wiispeak_enable";

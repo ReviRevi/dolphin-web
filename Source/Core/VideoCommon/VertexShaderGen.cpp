@@ -1,6 +1,9 @@
 // Copyright 2008 Dolphin Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#ifdef __EMSCRIPTEN__
+#include "Common/GL/GLUtil.h"
+#endif
 #include "VideoCommon/VertexShaderGen.h"
 
 #include "Common/Assert.h"
@@ -877,7 +880,11 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
               "colors_1 = o.colors_1;\n");
   }
 
-  if (host_config.backend_depth_clamp)
+  if (host_config.backend_depth_clamp
+#ifdef __EMSCRIPTEN__
+      && g_webgl_clip_distance  // WebGL without WEBGL_clip_cull_distance: no clip distances
+#endif
+  )
   {
     out.Write("gl_ClipDistance[0] = clipDist0;\n"
               "gl_ClipDistance[1] = clipDist1;\n");

@@ -21,7 +21,11 @@ ShaderHostConfig ShaderHostConfig::GetCurrent()
   bits.per_pixel_lighting = g_ActiveConfig.bEnablePixelLighting;
   bits.vertex_rounding = g_ActiveConfig.UseVertexRounding();
   bits.fast_depth_calc = g_ActiveConfig.bFastDepthCalc;
-  bits.bounding_box = g_ActiveConfig.bBBoxEnable;
+  // Only where the backend has bounding box support: otherwise (WebGPU) a
+  // game INI's BBoxEnable (Paper Mario: TTYD, Super Paper Mario) put a BBox
+  // storage buffer into every ubershader, which the backend can't bind, and
+  // those pipelines all failed.
+  bits.bounding_box = g_ActiveConfig.bBBoxEnable && g_backend_info.bSupportsBBox;
   bits.backend_dual_source_blend = g_backend_info.bSupportsDualSourceBlend;
   bits.backend_geometry_shaders = g_backend_info.bSupportsGeometryShaders;
   bits.backend_early_z = g_backend_info.bSupportsEarlyZ;

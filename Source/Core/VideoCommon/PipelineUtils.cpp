@@ -34,6 +34,21 @@ GXPipelineUid ApplyDriverBugs(const GXPipelineUid& in)
     ps->ztest = EmulatedZ::Early;
   }
 
+  // Exact logic ops from a copy of the framebuffer (WebGPU): the blend
+  // approximation breaks games that OR bit flags together, such as Twilight
+  // Princess building its minimap.
+  if (blend.logic_op_enable && !g_backend_info.bSupportsLogicOp &&
+      !g_backend_info.bSupportsFramebufferFetch && g_backend_info.bLogicOpViaFramebufferCopy &&
+      !blend.LogicOpApproximationIsExact())
+  {
+    ps->logic_op_enable = true;
+    ps->logic_op_mode = static_cast<u32>(blend.logic_mode.Value());
+    ps->no_dual_src = true;
+    blend.logic_op_enable = false;
+    blend.blend_enable = false;
+    blend.use_dual_src = false;
+  }
+
   // If framebuffer fetch is available, we can emulate logic ops in the fragment shader
   // and don't need the below blend approximation
   if (blend.logic_op_enable && !g_backend_info.bSupportsLogicOp &&
@@ -42,6 +57,18 @@ GXPipelineUid ApplyDriverBugs(const GXPipelineUid& in)
     if (!blend.LogicOpApproximationIsExact())
       WARN_LOG_FMT(VIDEO,
                    "Approximating logic op with blending, this will produce incorrect rendering.");
+#ifdef __EMSCRIPTEN__
+    {
+      static u32 seen = 0;
+      const u32 m = static_cast<u32>(blend.logic_mode.Value());
+      if (!(seen & (1u << m)))
+      {
+        seen |= 1u << m;
+        printf("[dolphin] logic op mode %u (color_update %d alpha_update %d)\n", m,
+               (int)blend.color_update, (int)blend.alpha_update);
+      }
+    }
+#endif
     if (blend.LogicOpApproximationWantsShaderHelp())
     {
       ps->emulate_logic_op_with_blend = true;

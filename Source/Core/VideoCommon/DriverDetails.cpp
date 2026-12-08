@@ -43,7 +43,7 @@ constexpr u32 m_os = OS_ALL | OS_OPENBSD;
 constexpr u32 m_os = OS_ALL | OS_NETBSD;
 #elif __HAIKU__
 constexpr u32 m_os = OS_ALL | OS_HAIKU;
-#elif (defined(__LIBRETRO__) && defined(__SWITCH2__))
+#elif (defined(__LIBRETRO__) && defined(__SWITCH2__)) || defined(__EMSCRIPTEN__)
 constexpr u32 m_os = OS_ALL;
 #endif
 

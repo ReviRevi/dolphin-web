@@ -121,7 +121,12 @@ bool VideoBackend::FillBackendInfo(GLContext* context)
   g_backend_info.bSupports3DVision = false;
   g_backend_info.bSupportsPostProcessing = true;
   g_backend_info.bSupportsSSAA = true;
+#ifdef __EMSCRIPTEN__
+  // WebGL rejects glDepthRange(near > far) with INVALID_OPERATION; let VideoCommon flip it.
+  g_backend_info.bSupportsReversedDepthRange = false;
+#else
   g_backend_info.bSupportsReversedDepthRange = true;
+#endif
   g_backend_info.bSupportsLogicOp = true;
   g_backend_info.bSupportsMultithreading = false;
   g_backend_info.bSupportsCopyToVram = true;

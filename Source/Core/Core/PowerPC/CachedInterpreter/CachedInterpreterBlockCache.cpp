@@ -4,6 +4,9 @@
 #include "Core/PowerPC/CachedInterpreter/CachedInterpreterBlockCache.h"
 
 #include "Core/PowerPC/CachedInterpreter/CachedInterpreterEmitter.h"
+#ifdef __EMSCRIPTEN__
+#include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
+#endif
 #include "Core/PowerPC/JitCommon/JitBase.h"
 
 CachedInterpreterBlockCache::CachedInterpreterBlockCache(JitBase& jit) : JitBaseBlockCache{jit}
@@ -18,6 +21,9 @@ void CachedInterpreterBlockCache::Init()
 
 void CachedInterpreterBlockCache::DestroyBlock(JitBlock& block)
 {
+#ifdef __EMSCRIPTEN__
+  CachedInterpreter::OnDestroyBlock(block);  // before the base poisons the entry
+#endif
   JitBaseBlockCache::DestroyBlock(block);
 
   if (block.near_begin != block.near_end)

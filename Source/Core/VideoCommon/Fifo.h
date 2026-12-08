@@ -77,6 +77,19 @@ public:
   void ResetVideoBuffer();
 #ifdef __LIBRETRO__
   void StopGpuLoop();
+  // Dual core on the web: keep running the GPU loop until the CPU thread has
+  // actually stopped for the frame (or max_ms passed), so nothing it queued is
+  // left waiting for the main thread between retro_run calls.
+  void RunGpuLoopUntilCPUIdle(int max_ms);
+  bool IsGpuFifoDrained();
+  // GPU worker (browser, WebGPU, dual core): the GPU loop runs in its own
+  // worker thread in short slices, instead of on the main thread.
+  void SetGpuWorker(bool on) { m_gpu_worker = on; }
+  bool UsesGpuWorker() const { return m_gpu_worker; }
+  void RunGpuSlice(int max_us);
+  // Bounds the next RunGpuLoop() call (the browser's main thread must never
+  // wait forever); 0 = no bound.
+  void SetGpuLoopDeadline(int max_ms) { m_loop_max_ms = max_ms; }
 #endif
 
 private:
@@ -93,6 +106,13 @@ private:
 #ifdef __LIBRETRO__
   // Set by StopGpuLoop(), so that a stop requested before RunGpuLoop() got going still ends it.
   std::atomic<bool> m_stop_gpu_loop_requested{false};
+  bool m_stop_when_cpu_idle = false;
+  u64 m_stop_deadline_us = 0;
+  bool m_gpu_worker = false;
+  bool m_slice_mode = false;
+  int m_loop_max_ms = 0;
+  u64 m_loop_deadline_us = 0;
+  u64 m_slice_deadline_us = 0;
 #endif
 
   Common::Flag m_emu_running_state;

@@ -16,6 +16,9 @@
 #include "Common/MsgHandler.h"
 
 #include "VideoCommon/VertexLoader.h"
+#ifdef __EMSCRIPTEN__
+#include "VideoCommon/VertexLoaderWasm.h"
+#endif
 #include "VideoCommon/VertexLoaderManager.h"
 #include "VideoCommon/VertexLoader_Color.h"
 #include "VideoCommon/VertexLoader_Normal.h"
@@ -248,6 +251,13 @@ std::unique_ptr<VertexLoaderBase> VertexLoaderBase::CreateVertexLoader(const TVt
   native_loader = std::make_unique<VertexLoaderX64>(vtx_desc, vtx_attr);
 #elif defined(_M_ARM_64)
   native_loader = std::make_unique<VertexLoaderARM64>(vtx_desc, vtx_attr);
+#elif defined(__EMSCRIPTEN__)
+  if (VertexLoaderWasm::Enabled())
+  {
+    auto wasm_loader = std::make_unique<VertexLoaderWasm>(vtx_desc, vtx_attr);
+    if (wasm_loader->IsValid())
+      native_loader = std::move(wasm_loader);
+  }
 #endif
 
   // Use the software loader as a fallback

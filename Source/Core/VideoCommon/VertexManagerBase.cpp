@@ -3,6 +3,12 @@
 
 #include "VideoCommon/VertexManagerBase.h"
 
+#ifdef __EMSCRIPTEN__
+#include <fmt/format.h>
+#include "Common/GL/GLUtil.h"
+#include "VideoCommon/XFMemory.h"
+#endif
+
 #include <array>
 #include <cmath>
 #include <memory>
@@ -438,6 +444,25 @@ void VertexManagerBase::Flush()
     return;
 
   m_is_flushed = true;
+#ifdef __EMSCRIPTEN__
+  if (bpmem.blendmode.logic_op_enable && !bpmem.blendmode.blend_enable)
+    WEBGL_STAT(logic_op_draws, 1);
+  if (WebGLTraceActive())
+  {
+    const auto& vp = xfmem.viewport;
+    const std::string line = fmt::format(
+        "draw prim={} idx={} gen={:08x} z={:08x} blend={:08x} dsta={:08x} pe={:08x} atest={:08x} "
+        "sc={:08x}-{:08x} tex0={:08x} tev0={:08x} cc0={:08x} ac0={:08x} vp=({:.1f},{:.1f} "
+        "o={:.1f},{:.1f} zr={:.0f} far={:.0f})",
+        static_cast<int>(m_current_primitive_type), m_index_generator.GetIndexLen(),
+        bpmem.genMode.hex, bpmem.zmode.hex, bpmem.blendmode.hex, bpmem.dstalpha.hex,
+        bpmem.zcontrol.hex, bpmem.alpha_test.hex, bpmem.scissorTL.hex, bpmem.scissorBR.hex,
+        bpmem.tex.GetUnit(0).texImage0.hex, bpmem.tevorders[0].hex,
+        bpmem.combiners[0].colorC.hex, bpmem.combiners[0].alphaC.hex, vp.wd, vp.ht, vp.xOrig,
+        vp.yOrig, vp.zRange, vp.farZ);
+    WebGLTrace(line.c_str());
+  }
+#endif
 
   if (m_draw_counter == 0)
   {
@@ -911,6 +936,12 @@ void VertexManagerBase::UpdatePipelineObject()
     // Exclusive ubershader mode, always use ubershaders.
     m_current_pipeline_object =
         g_shader_cache->GetUberPipelineForUid(m_current_uber_pipeline_config);
+    if (m_current_pipeline_object && !m_current_pipeline_object->IsReady())
+    {
+      // Still being created (asynchronous backend): skip, try again next draw.
+      m_current_pipeline_object = nullptr;
+      m_pipeline_config_changed = true;
+    }
   }
   break;
 
@@ -919,7 +950,7 @@ void VertexManagerBase::UpdatePipelineObject()
   {
     // Can we background compile shaders? If so, get the pipeline asynchronously.
     auto res = g_shader_cache->GetPipelineForUidAsync(m_current_pipeline_config);
-    if (res)
+    if (res && (!*res || (*res)->IsReady()))
     {
       // Specialized shaders are ready, prefer these.
       m_current_pipeline_object = *res;
@@ -931,6 +962,12 @@ void VertexManagerBase::UpdatePipelineObject()
       // Specialized shaders not ready, use the ubershaders.
       m_current_pipeline_object =
           g_shader_cache->GetUberPipelineForUid(m_current_uber_pipeline_config);
+      // An asynchronous backend may still be creating either pipeline: draw
+      // with the ubershader once it's ready, else skip; look again next draw
+      // (the specialized pipeline takes over as soon as it's ready).
+      m_pipeline_config_changed = true;
+      if (m_current_pipeline_object && !m_current_pipeline_object->IsReady())
+        m_current_pipeline_object = nullptr;
     }
     else
     {

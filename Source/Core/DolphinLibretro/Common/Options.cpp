@@ -758,6 +758,21 @@ static struct retro_core_option_v2_definition option_defs[] = {
     "enabled"
   },
   {
+    Libretro::Options::sysconf::GC_CAMERA_X,
+    "System Configuration > GameCube Camera Stick Left/Right",
+    "GameCube Camera Stick Left/Right",
+    "Left/right on the right stick (the GameCube C-stick). Some games move the camera the opposite way to modern games (The Wind Waker, Twilight Princess): Automatic swaps it for those. Never swapped automatically where the C-stick does something else (e.g. Smash Bros. attacks).",
+    nullptr,
+    CATEGORY_SYSCONF,
+    {
+      { "auto",     "Automatic (per game)" },
+      { "normal",   "Normal" },
+      { "inverted", "Swapped" },
+      { nullptr, nullptr }
+    },
+    "auto"
+  },
+  {
     Libretro::Options::sysconf::WIIMOTE_CONTINUOUS_SCANNING,
     "System Configuration > Wiimote Continuous Scanning",
     "Wiimote Continuous Scanning",
@@ -1517,10 +1532,11 @@ static struct retro_core_option_v2_definition option_defs[] = {
     Libretro::Options::wiimote::DEFAULT_DEVICE,
     "WiiMote > Device",
     "Device",
-    "Device to use on every Wii port, in place of the one set for that port. Real WiiMote plays with Wiimotes connected to this device, for example through a DolphinBar, and scans for them continuously.",
+    "Device to use on every Wii port, in place of the one set for that port. Automatic picks the controller the game is played with (sideways Wiimote, Nunchuk, Classic Controller, GameCube controller, MotionPlus) for known games, and the port's own device otherwise. Real WiiMote plays with Wiimotes connected to this device, for example through a DolphinBar, and scans for them continuously.",
     nullptr,
     CATEGORY_WIIMOTE,
     {
+      { "auto",                   "Automatic (per game)" },
       { "frontend",               "Set per port" },
       { "upright",                "WiiMote (upright)" },
       { "sideways",               "WiiMote (sideways)" },
@@ -1536,7 +1552,7 @@ static struct retro_core_option_v2_definition option_defs[] = {
       { "gamecube",               "GameCube Controller" },
       { nullptr, nullptr }
     },
-    "frontend"
+    "auto"
   },
   {
     Libretro::Options::wiimote::HOTKEY_SIDEWAYS_TOGGLE,

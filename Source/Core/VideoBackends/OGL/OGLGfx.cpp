@@ -6,6 +6,9 @@
 #include "Common/GL/GLContext.h"
 #include "Common/GL/GLExtensions/GLExtensions.h"
 #include "Common/GL/GLUtil.h"
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 #include "Common/Logging/LogManager.h"
 
 #include "VideoBackends/OGL/OGLConfig.h"
@@ -180,8 +183,13 @@ OGLGfx::OGLGfx(std::unique_ptr<GLContext> main_gl_context, float backbuffer_scal
 
   if (g_backend_info.bSupportsDepthClamp)
   {
-    glEnable(GL_CLIP_DISTANCE0);
-    glEnable(GL_CLIP_DISTANCE1);
+#ifdef __EMSCRIPTEN__
+    if (g_webgl_clip_distance)
+#endif
+    {
+      glEnable(GL_CLIP_DISTANCE0);
+      glEnable(GL_CLIP_DISTANCE1);
+    }
     glEnable(GL_DEPTH_CLAMP);
   }
 
@@ -271,14 +279,77 @@ void OGLGfx::SetViewport(float x, float y, float width, float height, float near
   glDepthRangef(near_depth, far_depth);
 }
 
+#ifdef __EMSCRIPTEN__
+EM_JS(void, dolphin_publish_gl_stats, (void* ptr, int count), {
+  Module.dolphinGLStatsPtr = ptr >>> 0;
+  Module.dolphinGLStatsNames = ["draws", "buffer_uploads", "buffer_kb", "texture_uploads",
+                                "texture_kb", "shader_compiles", "program_links", "readbacks",
+                                "efb_copies", "texture_binds", "program_binds", "flushes",
+                                "shader_failures", "feedback_unbinds", "vertex_depth_viewports",
+                                "logic_op_draws"];
+  Module.dolphinGLStats = function() {
+    var o = {}, base = Module.dolphinGLStatsPtr >> 2;
+    for (var i = 0; i < Module.dolphinGLStatsNames.length; i++)
+      o[Module.dolphinGLStatsNames[i]] = Module.HEAPU32[base + i] >>> 0;
+    return o;
+  };
+});
+#endif
+
+
+void OGLGfx::BreakFeedbackLoops()
+{
+  // WebGL refuses any draw while a texture attached to the bound framebuffer is
+  // also bound to a texture unit the program's samplers use ("Feedback loop
+  // formed between Framebuffer and active Texture"), even if it isn't sampled.
+  // Desktop GL allows this. Dolphin leaves stale bindings, e.g. a texture-cache
+  // entry it later renders into: unbind those.
+  static bool published = false;
+  if (!published)
+  {
+    published = true;
+    dolphin_publish_gl_stats(&g_webgl_stats, sizeof(g_webgl_stats) / 4);
+  }
+  static const bool enabled = WebGLDebugFlag("DOLPHIN_GL_FEEDBACK", 1) != 0;
+  if (!enabled)
+    return;
+  if (!m_current_framebuffer)
+    return;
+  const AbstractTexture* color = m_current_framebuffer->GetColorAttachment();
+  const AbstractTexture* depth = m_current_framebuffer->GetDepthAttachment();
+  if (!color && !depth)
+    return;
+  for (size_t i = 0; i < m_bound_textures.size(); i++)
+  {
+    const AbstractTexture* t = m_bound_textures[i];
+    if (!t || (t != color && t != depth))
+      continue;
+    glActiveTexture(static_cast<GLenum>(GL_TEXTURE0 + i));
+    glBindTexture(static_cast<const OGLTexture*>(t)->GetGLTarget(), 0);
+    m_bound_textures[i] = nullptr;
+    WEBGL_STAT(feedback_unbinds, 1);
+  }
+}
+
 void OGLGfx::Draw(u32 base_vertex, u32 num_vertices)
 {
+#ifdef __EMSCRIPTEN__
+  BreakFeedbackLoops();
+  WEBGL_STAT(draws, 1);
+#endif
   glDrawArrays(static_cast<const OGLPipeline*>(m_current_pipeline)->GetGLPrimitive(), base_vertex,
                num_vertices);
+#ifdef __EMSCRIPTEN__
+  WebGLBatchBegin();
+#endif
 }
 
 void OGLGfx::DrawIndexed(u32 base_index, u32 num_indices, u32 base_vertex)
 {
+#ifdef __EMSCRIPTEN__
+  BreakFeedbackLoops();
+  WEBGL_STAT(draws, 1);
+#endif
   if (g_ogl_config.bSupportsGLBaseVertex)
   {
     glDrawElementsBaseVertex(static_cast<const OGLPipeline*>(m_current_pipeline)->GetGLPrimitive(),
@@ -290,6 +361,9 @@ void OGLGfx::DrawIndexed(u32 base_index, u32 num_indices, u32 base_vertex)
     glDrawElements(static_cast<const OGLPipeline*>(m_current_pipeline)->GetGLPrimitive(),
                    num_indices, GL_UNSIGNED_SHORT, static_cast<u16*>(nullptr) + base_index);
   }
+#ifdef __EMSCRIPTEN__
+  WebGLBatchBegin();
+#endif
 }
 
 void OGLGfx::DispatchComputeShader(const AbstractShader* shader, u32 groupsize_x, u32 groupsize_y,
@@ -387,7 +461,10 @@ void OGLGfx::ClearRegion(const MathUtil::Rectangle<int>& target_rc, bool colorEn
   if (zEnable)
   {
     glDepthMask(zEnable ? GL_TRUE : GL_FALSE);
-    glClearDepthf(float(z & 0xFFFFFF) / 16777216.0f);
+    float clear_depth = float(z & 0xFFFFFF) / 16777216.0f;
+    if (!g_backend_info.bSupportsReversedDepthRange)
+      clear_depth = 1.0f - clear_depth;  // depth is stored as 1 - z (see ApplyDepthState)
+    glClearDepthf(clear_depth);
     clear_mask |= GL_DEPTH_BUFFER_BIT;
   }
 
@@ -450,6 +527,7 @@ void OGLGfx::Flush()
   // ensure all commands are sent to the GPU.
   // Otherwise the driver could batch several frames together.
   glFlush();
+  WEBGL_STAT(flushes, 1);
 }
 
 void OGLGfx::WaitForGPUIdle()
@@ -487,7 +565,11 @@ void OGLGfx::CheckForSurfaceResize()
 void OGLGfx::BeginUtilityDrawing()
 {
   AbstractGfx::BeginUtilityDrawing();
-  if (g_backend_info.bSupportsDepthClamp)
+  if (g_backend_info.bSupportsDepthClamp
+#ifdef __EMSCRIPTEN__
+      && g_webgl_clip_distance
+#endif
+  )
   {
     glDisable(GL_CLIP_DISTANCE0);
     glDisable(GL_CLIP_DISTANCE1);
@@ -497,7 +579,11 @@ void OGLGfx::BeginUtilityDrawing()
 void OGLGfx::EndUtilityDrawing()
 {
   AbstractGfx::EndUtilityDrawing();
-  if (g_backend_info.bSupportsDepthClamp)
+  if (g_backend_info.bSupportsDepthClamp
+#ifdef __EMSCRIPTEN__
+      && g_webgl_clip_distance
+#endif
+  )
   {
     glEnable(GL_CLIP_DISTANCE0);
     glEnable(GL_CLIP_DISTANCE1);
@@ -529,8 +615,17 @@ void OGLGfx::ApplyDepthState(const DepthState state)
   if (m_current_depth_state == state)
     return;
 
+#ifdef __EMSCRIPTEN__
+  // WebGL build: bSupportsReversedDepthRange is false (WebGL rejects glDepthRange(near > far)),
+  // so VideoCommon stores depth as 1 - z and the comparisons have to be flipped, as the D3D
+  // backend does. Without this every depth test was backwards (menus drawn in front of a
+  // background disappeared).
+  const GLenum glCmpFuncs[8] = {GL_NEVER, GL_GREATER,  GL_EQUAL,  GL_GEQUAL,
+                                GL_LESS,  GL_NOTEQUAL, GL_LEQUAL, GL_ALWAYS};
+#else
   const GLenum glCmpFuncs[8] = {GL_NEVER,   GL_LESS,     GL_EQUAL,  GL_LEQUAL,
                                 GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS};
+#endif
 
   if (state.test_enable)
   {
@@ -644,6 +739,7 @@ void OGLGfx::SetTexture(u32 index, const AbstractTexture* texture)
   if (m_bound_textures[index] == gl_texture)
     return;
 
+  WEBGL_STAT(texture_binds, 1);
   glActiveTexture(GL_TEXTURE0 + index);
   if (gl_texture)
     glBindTexture(gl_texture->GetGLTarget(), gl_texture->GetGLTextureId());

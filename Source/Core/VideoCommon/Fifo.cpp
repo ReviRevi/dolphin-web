@@ -3,6 +3,13 @@
 
 #include "VideoCommon/Fifo.h"
 
+#include "Common/Timer.h"
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include <emscripten/threading.h>
+#endif
+#include "Core/HW/CPU.h"
+
 #include <atomic>
 #include <cstring>
 
@@ -296,11 +303,54 @@ void FifoManager::ResetVideoBuffer()
 // Purpose: Keep the Core HW updated about the CPU-GPU distance
 void FifoManager::RunGpuLoop()
 {
+#ifdef __EMSCRIPTEN__
+  m_loop_deadline_us =
+      m_loop_max_ms ? Common::Timer::NowUs() + static_cast<u64>(m_loop_max_ms) * 1000 : 0;
+#endif
   m_gpu_mainloop.Run(
       [this] {
+#ifdef __EMSCRIPTEN__
+        // Calls other threads proxied to the browser's main thread (file
+        // system access from the DVD/memory card threads, ...) only run when
+        // this thread processes them. Blocked in this loop it otherwise
+        // wouldn't, and a thread waiting on such a call never ends the frame
+        // (the tab used to lock up at loads; now caught by the watchdog).
+        if (emscripten_is_main_runtime_thread())
+          emscripten_main_thread_process_queued_calls();
+#endif
 #ifdef __LIBRETRO__
-        if (m_stop_gpu_loop_requested.load())
+        if (m_stop_gpu_loop_requested.load() && !m_slice_mode)
           m_gpu_mainloop.Stop(Common::BlockingLoop::StopMode::NonBlock);
+        // GPU worker: return to the worker's event loop regularly (WebGPU
+        // promises, proxied calls and the frame hand-off run there).
+        if (m_slice_mode && Common::Timer::NowUs() >= m_slice_deadline_us)
+          m_gpu_mainloop.Stop(Common::BlockingLoop::StopMode::NonBlock);
+        if (m_loop_deadline_us && Common::Timer::NowUs() >= m_loop_deadline_us)
+        {
+          // Watchdog: the CPU thread didn't end the frame in time. Give the
+          // browser its thread back; the next retro_run carries on.
+          m_loop_deadline_us = 0;
+          EM_ASM({ console.warn('[dolphin] GPU loop watchdog: frame not finished after ' + $0 +
+                                ' ms (cpu state ' + $1 + ', cpu idle ' + $2 + ', fifo distance ' + $3 + ')'); },
+                 m_loop_max_ms, static_cast<int>(m_system.GetCPU().GetState()),
+                 static_cast<int>(m_system.GetCPU().IsCPUThreadIdle()),
+                 static_cast<int>(m_system.GetCommandProcessor().GetFifo().CPReadWriteDistance.load()));
+          m_gpu_mainloop.Stop(Common::BlockingLoop::StopMode::NonBlock);
+        }
+#endif
+#ifdef __LIBRETRO__
+        if (m_stop_when_cpu_idle &&
+            (m_system.GetCPU().IsCPUThreadIdle() ||
+             Common::Timer::NowUs() >= m_stop_deadline_us))
+          m_gpu_mainloop.Stop(Common::BlockingLoop::StopMode::NonBlock);
+#ifdef __EMSCRIPTEN__
+        // The loop normally ends when the CPU thread finishes the frame
+        // (StopGpuLoop). If the CPU is parked instead (a save state paused and
+        // resumed it at the wrong moment, then the frame step paused it), that
+        // never comes, and the browser's main thread would wait forever.
+        if (!m_slice_mode && m_system.GetCPU().IsStepping() && m_system.GetCPU().IsCPUThreadIdle())
+          m_gpu_mainloop.Stop(Common::BlockingLoop::StopMode::NonBlock);
+#endif
 #endif
 
         // Run events from the CPU thread.
@@ -401,11 +451,50 @@ void FifoManager::RunGpuLoop()
           g_framebuffer_manager->RefreshPeekCache();
         }
       },
+#if defined(__EMSCRIPTEN__)
+      1);  // the main thread can't sleep anyway; check the conditions above often
+#elif defined(__LIBRETRO__)
+      m_stop_when_cpu_idle ? 1 : 100);
+#else
       100);
+#endif
 #ifdef __LIBRETRO__
   m_stop_gpu_loop_requested.store(false);
 #endif
 }
+
+#ifdef __LIBRETRO__
+bool FifoManager::IsGpuFifoDrained()
+{
+  if (m_use_deterministic_gpu_thread)
+    return m_video_buffer_seen_ptr >= m_video_buffer_write_ptr;
+  auto& command_processor = m_system.GetCommandProcessor();
+  auto& fifo = command_processor.GetFifo();
+  return command_processor.IsInterruptWaiting() ||
+         !fifo.bFF_GPReadEnable.load(std::memory_order_relaxed) ||
+         !fifo.CPReadWriteDistance.load(std::memory_order_relaxed) || AtBreakpoint(m_system);
+}
+
+void FifoManager::RunGpuSlice(int max_us)
+{
+  m_slice_mode = true;
+  m_slice_deadline_us = Common::Timer::NowUs() + static_cast<u64>(max_us);
+  RunGpuLoop();
+  m_slice_mode = false;
+}
+
+void FifoManager::RunGpuLoopUntilCPUIdle(int max_ms)
+{
+  if (m_gpu_worker)
+    return;  // the GPU worker services it
+  if (m_system.GetCPU().IsCPUThreadIdle())
+    return;
+  m_stop_when_cpu_idle = true;
+  m_stop_deadline_us = Common::Timer::NowUs() + static_cast<u64>(max_ms) * 1000;
+  RunGpuLoop();
+  m_stop_when_cpu_idle = false;
+}
+#endif
 
 void FifoManager::FlushGpu()
 {

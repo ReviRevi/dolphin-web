@@ -78,6 +78,11 @@ public:
   explicit AbstractPipeline(const AbstractPipelineConfig& config) : m_config(config) {}
   virtual ~AbstractPipeline() = default;
 
+  // Whether the backend can draw with it yet. Backends that create pipelines
+  // asynchronously (WebGPU) return false until it's done; the vertex manager
+  // then uses the ubershader pipeline (or skips the draw) meanwhile.
+  virtual bool IsReady() const { return true; }
+
   AbstractPipelineConfig m_config;
 
   // "Cache data" can be used to assist a driver with creating pipelines by using previously

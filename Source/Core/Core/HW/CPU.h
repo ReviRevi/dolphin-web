@@ -82,6 +82,10 @@ public:
   // Shorthand for GetState() == State::Stepping.
   // WARNING: State::PowerDown will return false, not just State::Running.
   bool IsStepping() const;
+#ifdef __LIBRETRO__
+  // Whether the CPU thread is parked (not executing guest code).
+  bool IsCPUThreadIdle();
+#endif
 
   // Get current CPU Thread State
   State GetState() const;
@@ -114,6 +118,7 @@ public:
   }
 #endif
 private:
+  void WaitForCPUThreadIdle(std::unique_lock<std::mutex>& state_lock);
   void FlushStepSyncEventLocked();
   void ExecutePendingJobs(std::unique_lock<std::mutex>& state_lock);
   void StartTimePlayedTimer();

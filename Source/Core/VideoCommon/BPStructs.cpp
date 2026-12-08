@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "VideoCommon/BPStructs.h"
+#ifdef __EMSCRIPTEN__
+#include "Common/GL/GLUtil.h"
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -306,6 +309,20 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
         // bpmem.zcontrol.pixel_format to PixelFormat::Z24 is when the game wants to copy from
         // ZBuffer (Zbuffer uses 24-bit Format)
         bool is_depth_copy = bpmem.zcontrol.pixel_format == PixelFormat::Z24;
+#ifdef __EMSCRIPTEN__
+        {
+          static int n = 0;
+          if (n < 40 && WebGLDebugFlag("DOLPHIN_LOG_COPIES", 0))
+          {
+            n++;
+            printf("[copy] src %d,%d %ux%u fmt %u depth %d intensity %d half %d dst %08x pixfmt %u\n",
+                   srcRect.left, srcRect.top, copy_width, copy_height,
+                   static_cast<u32>(PE_copy.tp_realFormat()), is_depth_copy,
+                   (int)(PE_copy.intensity_fmt && PE_copy.auto_conv), (int)PE_copy.half_scale,
+                   destAddr, static_cast<u32>(bpmem.zcontrol.pixel_format.Value()));
+          }
+        }
+#endif
         g_texture_cache->CopyRenderTargetToTexture(
             destAddr, PE_copy.tp_realFormat(), copy_width, copy_height, destStride, is_depth_copy,
             srcRect, PE_copy.intensity_fmt && PE_copy.auto_conv, PE_copy.half_scale, 1.0f,

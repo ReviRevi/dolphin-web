@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstddef>
+#include <vector>
 
 #include "Common/CommonTypes.h"
 #include "Common/RangeSizeSet.h"
@@ -21,6 +22,11 @@ namespace CPU
 enum class State;
 }
 class Interpreter;
+
+#ifdef __EMSCRIPTEN__
+// WebAssembly JIT on, with long blocks (DOLPHIN_WASM_JIT_LONGBLOCKS, default 1).
+bool WasmJitBlocksEnabled();
+#endif
 
 class CachedInterpreter : public JitBase, public CachedInterpreterCodeBlock
 {
@@ -54,6 +60,17 @@ public:
   std::size_t DisassembleFarCode(const JitBlock& block, std::ostream& stream) const override;
 
   JitBaseBlockCache* GetBlockCache() override { return &m_block_cache; }
+
+#ifdef __EMSCRIPTEN__
+  // WebAssembly JIT tier (CachedInterpreterWasm.cpp): hot blocks get their
+  // callback list compiled into a WebAssembly function.
+  static constexpr u32 WASM_JIT_THRESHOLD = 16;  // runs before a block is compiled
+  static void OnDestroyBlock(const JitBlock& block);
+  // Compiled blocks are installed in batches (one WebAssembly module for many
+  // blocks); called at every timing slice, installs a batch that has waited
+  // long enough.
+  static void WasmJitSliceTick();
+#endif
   const char* GetName() const override { return "Cached Interpreter"; }
   const CommonAsmRoutinesBase* GetAsmRoutines() override { return nullptr; }
 
@@ -72,6 +89,19 @@ private:
 
   void LogGeneratedCode() const;
 
+#ifdef __EMSCRIPTEN__
+  struct WasmEntryOperands;
+  static s32 WasmEntry(PowerPC::PowerPCState& ppc_state, const WasmEntryOperands& operands);
+  static s32 WasmEntry(std::ostream& stream, const WasmEntryOperands& operands);
+  void CompileWasm(WasmEntryOperands& entry);
+  // Compiled blocks waiting to be installed together as one module.
+  struct WasmBatchItem;
+  static void WasmBatchFlush();
+  static std::vector<WasmBatchItem> s_wasm_batch;
+  static size_t s_wasm_batch_bytes;
+  static u32 s_wasm_batch_age;
+#endif
+
   struct StartProfiledBlockOperands;
   template <bool profiled>
   struct EndBlockOperands;
@@ -81,6 +111,7 @@ private:
   struct WriteBrokenBlockNPCOperands;
   struct CheckHaltOperands;
   struct CheckIdleOperands;
+  struct EndBlockIfTakenOperands;
 
   static s32 StartProfiledBlock(PowerPC::PowerPCState& ppc_state,
                                 const StartProfiledBlockOperands& operands);
@@ -110,6 +141,11 @@ private:
   static s32 CheckBreakpoint(std::ostream& stream, const CheckHaltOperands& operands);
   static s32 CheckIdle(PowerPC::PowerPCState& ppc_state, const CheckIdleOperands& operands);
   static s32 CheckIdle(std::ostream& stream, const CheckIdleOperands& operands);
+  // Conditional branch in the middle of a block (OPTION_CONDITIONAL_CONTINUE):
+  // ends the block only if the branch was taken.
+  static s32 EndBlockIfTaken(PowerPC::PowerPCState& ppc_state,
+                             const EndBlockIfTakenOperands& operands);
+  static s32 EndBlockIfTaken(std::ostream& stream, const EndBlockIfTakenOperands& operands);
 
   Common::RangeSizeSet<u8*> m_free_ranges;
   CachedInterpreterBlockCache m_block_cache;
@@ -133,6 +169,14 @@ template <>
 struct CachedInterpreter::EndBlockOperands<true> : CachedInterpreter::EndBlockOperands<false>
 {
   JitBlock::ProfileData* profile_data;
+};
+
+struct CachedInterpreter::EndBlockIfTakenOperands
+{
+  u32 downcount;
+  u32 num_load_stores;
+  u32 num_fp_inst;
+  u32 fallthrough_pc;  // npc when the branch wasn't taken
 };
 
 struct CachedInterpreter::InterpretOperands
@@ -174,3 +218,15 @@ struct CachedInterpreter::CheckIdleOperands
   CoreTiming::CoreTimingManager& core_timing;
   u32 idle_pc;
 };
+
+#ifdef __EMSCRIPTEN__
+// First callback of every block. `fn` is the compiled block's table index
+// (0: not compiled yet); `calls` counts runs until it's hot enough to compile.
+struct CachedInterpreter::WasmEntryOperands
+{
+  u32 fn;
+  u32 calls;
+  JitBlock* block;
+  u32 : 32;
+};
+#endif

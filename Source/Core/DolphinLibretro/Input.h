@@ -50,6 +50,9 @@ static retro_sensor_interface sensor_interface = {0};
 void Init(const WindowSystemInfo& wsi);
 void InitStage2();
 void InitSensors();
+// Once the game's ID is known: redo the ports set before it was, so the
+// per-game choices (Automatic Wiimote device, GameCube camera stick) apply.
+void OnGameIdKnown();
 // VR: player 1's Wiimote takes its motion and pointing from the right VR controller.
 bool UsesVRMotion(unsigned port);
 // Accelerometer in m/s^2 and gyroscope in rad/s about the remote's axes (+X left, +Y back,

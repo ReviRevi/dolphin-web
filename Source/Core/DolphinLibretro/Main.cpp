@@ -1,4 +1,12 @@
+#include <atomic>
+#include <functional>
 
+#include "Common/GL/GLUtil.h"
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include <emscripten/threading.h>
+#include "VideoBackends/WebGPU/WGPUBackend.h"
+#endif
 #include <cmath>
 #include <cstdint>
 #include <libretro.h>
@@ -25,6 +33,8 @@
 #include "Core/Config/SYSCONFSettings.h"
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
+#include "Core/FifoPlayer/FifoDataFile.h"
+#include "Core/FifoPlayer/FifoRecorder.h"
 #include "Core/GeckoCode.h"
 #include "Core/GeckoCodeConfig.h"
 #include "Core/HW/CPU.h"
@@ -149,6 +159,12 @@ cb(RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO, (void*)subsystems);
 
 void retro_init(void)
 {
+#ifdef __EMSCRIPTEN__
+  // Start creating the WebGPU device early: it's asynchronous and must be ready
+  // by the time the game boots.
+  if (WebGLDebugFlag("DOLPHIN_WEBGPU", 0) != 0)
+    WGPU::Kick();
+#endif
   uint64_t serialization_quirks = RETRO_SERIALIZATION_QUIRK_MUST_INITIALIZE;
   Libretro::environ_cb(RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS, &serialization_quirks);
 
@@ -242,8 +258,156 @@ void retro_reset(void)
   Core::System::GetInstance().GetProcessorInterface().ResetButton_Tap();
 }
 
+#ifdef __EMSCRIPTEN__
+// Frame pipelining (dual core, no GPU worker). retro_run releases the CPU
+// thread for one frame and returns once it has parked at the frame's end; the
+// CPU thread then sat idle until the browser's next animation frame (5-9% of
+// its time in traces). When emulation is behind (a frame takes longer than a
+// display refresh), the next frame is released just before retro_run returns,
+// so the CPU emulates frame N+1 while the browser presents frame N; the next
+// retro_run services its GPU work. At full speed nothing changes (no added
+// input latency). On by default on desktops with 8+ threads (see
+// dolphin_debug_flag in GLUtil.cpp: Twilight Princess went from ~60% to ~95% in
+// quiet areas on an 8-core laptop, no added latency noticed); off on phones and
+// smaller machines (on a 2-core test VM it was slower: the CPU thread competes
+// with the browser's own work during the hand-off).
+// globalThis.DOLPHIN_PIPELINE_FRAMES = 0/1 overrides.
+static bool s_frame_in_flight = false;
+static double s_frame_kick_ms = 0;
+static bool PipelineFramesEnabled()
+{
+  static const int v = WebGLDebugFlag("DOLPHIN_PIPELINE_FRAMES", 0);
+  return v != 0;
+}
+// Ends a pipelined frame the CPU thread is still running (before save states,
+// unloading, ...), so those see the CPU parked at a frame boundary as before.
+extern "C" void LibretroFinishFrameInFlight()
+{
+  if (!s_frame_in_flight)
+    return;
+  s_frame_in_flight = false;
+  Core::System& system = Core::System::GetInstance();
+  system.GetFifo().SetGpuLoopDeadline(500);
+  system.GetFifo().RunGpuLoop();
+  system.GetFifo().SetGpuLoopDeadline(0);
+  system.GetFifo().RunGpuLoopUntilCPUIdle(50);
+}
+
+// GPU command recording for debugging rendering problems:
+// globalThis.DOLPHIN_FIFO_RECORD = <frames> records that many frames into a
+// Dolphin FIFO log (.dff) and downloads it.
+EM_JS(int, dolphin_take_fifo_request, (), {
+  var n = globalThis.DOLPHIN_FIFO_RECORD | 0;
+  if (n > 0) globalThis.DOLPHIN_FIFO_RECORD = 0;
+  return n;
+});
+EM_JS(void, dolphin_download_fifo, (const char* path), {
+  try {
+    var data = FS.readFile(UTF8ToString(path));
+    var url = URL.createObjectURL(new Blob([data], {type: "application/octet-stream"}));
+    globalThis.DOLPHIN_FIFO_URL = url;
+    var a = document.createElement("a");
+    a.href = url; a.download = "dolphin-" + Date.now() + ".dff";
+    document.body.appendChild(a); a.click(); a.remove();
+    console.log("[dolphin] FIFO log saved (" + data.length + " bytes)");
+  } catch (e) { console.log("[dolphin] FIFO log save failed", e); }
+});
+extern "C" void LibretroGLReacquireState();
+
+// Speed over per-game accuracy settings (Dolphin's game INIs turn some on,
+// e.g. The Wind Waker): set on the "current run" layer, above the game's.
+//   DOLPHIN_EFB_TO_TEXTURE = 1: keep EFB copies on the GPU only (no copy to
+//     emulated RAM; WW's Picto Box can crash).
+//   DOLPHIN_EFB_ACCESS = 0: no CPU reads of the EFB (WW's sun flare shows
+//     through walls).
+static void ApplySpeedOverrides()
+{
+  static bool done = false;
+  if (done || SConfig::GetInstance().GetGameID().empty())
+    return;
+  done = true;
+  // Ports set up before the game's ID was known get its per-game controls.
+  Libretro::Input::OnGameIdKnown();
+  if (WebGLDebugFlag("DOLPHIN_EFB_TO_TEXTURE", 0) != 0)
+  {
+    Config::SetCurrent(Config::GFX_HACK_SKIP_EFB_COPY_TO_RAM, true);
+    printf("[dolphin] EFB copies stay on the GPU (DOLPHIN_EFB_TO_TEXTURE)\n");
+  }
+  // Curated per-game overrides: only settings whose effect in that game is
+  // known and harmless (no crashes, no broken gameplay). Dolphin's own game
+  // INIs stay in charge otherwise. globalThis.DOLPHIN_GAME_OVERRIDES = 0 off.
+  if (WebGLDebugFlag("DOLPHIN_GAME_OVERRIDES", 1) != 0)
+  {
+    const std::string id = SConfig::GetInstance().GetGameID();
+    // The Wind Waker: CPU EFB reads only feed the sun's lens-flare
+    // occlusion (the flare then shows through walls); each read makes the
+    // CPU thread wait for the GPU. EFB copies to RAM stay on (Picto Box).
+    if (id.rfind("GZL", 0) == 0)
+    {
+      Config::SetCurrent(Config::GFX_HACK_EFB_ACCESS_ENABLE, false);
+      printf("[dolphin] game override: CPU EFB access off (lens flare shows through walls)\n");
+    }
+  }
+  if (WebGLDebugFlag("DOLPHIN_EFB_ACCESS", 1) == 0)
+  {
+    Config::SetCurrent(Config::GFX_HACK_EFB_ACCESS_ENABLE, false);
+    printf("[dolphin] CPU EFB access off (DOLPHIN_EFB_ACCESS)\n");
+  }
+  // DOLPHIN_CPU_CLOCK = <percent>: Dolphin's emulated CPU clock override
+  // (e.g. 80). Less emulated CPU work per frame; games that need the full
+  // clock slow down internally instead.
+  if (const int pct = WebGLDebugFlag("DOLPHIN_CPU_CLOCK", 100); pct > 0 && pct != 100)
+  {
+    Config::SetCurrent(Config::MAIN_OVERCLOCK, pct / 100.0f);
+    Config::SetCurrent(Config::MAIN_OVERCLOCK_ENABLE, true);
+    printf("[dolphin] emulated CPU clock %d%% (DOLPHIN_CPU_CLOCK)\n", pct);
+  }
+  printf("[dolphin] game %s: EFB copies to RAM %s, CPU EFB access %s\n",
+         SConfig::GetInstance().GetGameID().c_str(),
+         Config::Get(Config::GFX_HACK_SKIP_EFB_COPY_TO_RAM) ? "off" : "ON",
+         Config::Get(Config::GFX_HACK_EFB_ACCESS_ENABLE) ? "ON" : "off");
+}
+static std::atomic<int> s_fifo_record_state{0};  // 0 idle, 1 recording, 2 done
+
+static void PollFifoRecording(Core::System& system)
+{
+  auto& rec = system.GetFifoRecorder();
+  if (s_fifo_record_state.load() == 2)
+  {
+    s_fifo_record_state = 0;
+    const char* path = "/tmp/dolphin-fifo.dff";
+    if (rec.GetRecordedFile() && rec.GetRecordedFile()->Save(path))
+      dolphin_download_fifo(path);
+    else
+      printf("[dolphin] FIFO log: nothing recorded\n");
+    rec.StopRecording();
+    return;
+  }
+  if (s_fifo_record_state.load() != 0)
+    return;
+  const int frames = dolphin_take_fifo_request();
+  if (frames <= 0)
+    return;
+  printf("[dolphin] recording %d frames of GPU commands\n", frames);
+  s_fifo_record_state = 1;
+  rec.StartRecording(frames, [] { s_fifo_record_state = 2; });
+}
+#endif
+
 void retro_run(void)
 {
+#ifdef __EMSCRIPTEN__
+  LibretroGLReacquireState();
+  PollFifoRecording(Core::System::GetInstance());
+  ApplySpeedOverrides();
+#endif
+#ifdef __EMSCRIPTEN__
+  // Never leave recorded WebGL calls pending when control returns to the frontend.
+  struct BatchFlushAtExit
+  {
+    ~BatchFlushAtExit() { WebGLBatchFlush(); }
+  } batch_flush_at_exit;
+#endif
   Libretro::Input::InitSensors();
   Libretro::Options::CheckForUpdatedVariables();
   Libretro::FrameTiming::CheckForFastForwarding();
@@ -541,10 +705,67 @@ void retro_run(void)
   RETRO_PERFORMANCE_INIT(dolphin_main_func);
   RETRO_PERFORMANCE_START(dolphin_main_func);
 
+#ifdef __EMSCRIPTEN__
+  if (system.IsDualCoreMode() && system.GetFifo().UsesGpuWorker())
+  {
+    // GPU worker: the worker runs the GPU; this thread only steps the CPU a
+    // frame, waits for it (bounded, so the page never hangs), and hands the
+    // worker's newest picture to RetroArch.
+    WGPU::EnableGpuTicks(true);
+    Core::DoFrameStep(system);
+    auto& cpu = system.GetCPU();
+    const double t0 = emscripten_get_now();
+    while (!(cpu.IsStepping() && cpu.IsCPUThreadIdle()) && emscripten_get_now() - t0 < 100.0)
+    {
+      emscripten_main_thread_process_queued_calls();
+      emscripten_thread_sleep(0.25);
+    }
+    const int wh = WGPU::MainPresent(
+        static_cast<unsigned>(Libretro::Video::hw_render.get_current_framebuffer()));
+    if (wh)
+      Libretro::Video::video_cb(RETRO_HW_FRAME_BUFFER_VALID, wh >> 16, wh & 0xFFFF, 0);
+    else
+      Libretro::Video::video_cb(nullptr, 0, 0, 0);
+  }
+  else
+#endif
   if (system.IsDualCoreMode())
   {
+#ifdef __EMSCRIPTEN__
+    // A pipelined frame is already running (released by the previous call).
+    if (!s_frame_in_flight)
+    {
+      s_frame_kick_ms = emscripten_get_now();
+      Core::DoFrameStep(system);
+    }
+    s_frame_in_flight = false;
+    // Watchdog: never hold the browser's thread more than half a second.
+    system.GetFifo().SetGpuLoopDeadline(500);
+    system.GetFifo().RunGpuLoop();
+    system.GetFifo().SetGpuLoopDeadline(0);
+#else
     Core::DoFrameStep(system);
     system.GetFifo().RunGpuLoop();
+#endif
+#ifdef __EMSCRIPTEN__
+    // The CPU thread signals the end of the frame (StopGpuLoop) just before it
+    // pauses, and may still queue GPU work in between. Service it until the CPU
+    // thread is parked: otherwise a save state (the site saves every 30 s) or
+    // anything that flushes the GPU from the main thread waits on work only the
+    // main thread can run, and the page freezes.
+    system.GetFifo().RunGpuLoopUntilCPUIdle(50);
+    // Behind: the frame took longer than a display refresh (60 Hz). Release
+    // the next one now (CPU parked at the frame boundary only).
+    const double now_ms = emscripten_get_now();
+    auto& cpu = system.GetCPU();
+    if (PipelineFramesEnabled() && now_ms - s_frame_kick_ms > 17.5 && cpu.IsStepping() &&
+        cpu.IsCPUThreadIdle())
+    {
+      s_frame_kick_ms = now_ms;
+      Core::DoFrameStep(system);
+      s_frame_in_flight = true;
+    }
+#endif
   }
   else
   {
@@ -552,32 +773,85 @@ void retro_run(void)
   }
 
   RETRO_PERFORMANCE_STOP(dolphin_main_func);
+#ifdef __EMSCRIPTEN__
+  if (system.IsDualCoreMode())
+  {
+    if (SoundStream* stream = system.GetSoundStream())
+      static_cast<Libretro::Audio::Stream*>(stream)->PushAudioForFrame();
+  }
+  Libretro::Audio::DrainPendingAudio();
+#endif
 
   if (Libretro::Input::g_has_microphone_support)
     poll_microphone();
 }
 
+// Save states. In dual core the state is taken on the main thread with the CPU
+// thread paused (it pauses while the GPU keeps being serviced). Before, the
+// measuring pass ran on the CPU thread, so the video state (textures, EFB) was
+// read and rebuilt from a thread that has no WebGPU device.
+static void RunStateOp(Core::System& system, const std::function<void()>& op)
+{
+#ifdef __EMSCRIPTEN__
+  LibretroFinishFrameInFlight();
+  LibretroGLReacquireState();  // the GPU may draw while we wait
+#endif
+  if (system.IsDualCoreMode())
+  {
+    AsyncRequests* ar = AsyncRequests::GetInstance();
+    ar->SetPassthrough(true);
+    {
+      Core::CPUThreadGuard guard(system);
+#ifdef __EMSCRIPTEN__
+      // GPU worker: run the whole state op there, where the video state lives,
+      // instead of proxying every texture call to it.
+      if (WGPU::GpuWorkerActive())
+      {
+        WGPU::RunOnGpuWorker([&] {
+          Core::DeclareAsCPUThread();
+          op();
+          Core::UndeclareAsCPUThread();
+        });
+      }
+      else
+#endif
+      op();
+    }
+    ar->SetPassthrough(false);
+    return;
+  }
+  Core::RunOnCPUThread(system, [&] { op(); }, true);
+}
+
+#ifdef __EMSCRIPTEN__
+// globalThis.DOLPHIN_STATE_TIMING = 1: log how long each save-state pass takes.
+static double StateTimerStart()
+{
+  static const int on = WebGLDebugFlag("DOLPHIN_STATE_TIMING", 0);
+  return on ? emscripten_get_now() : -1.0;
+}
+static void StateTimerEnd(double t0, const char* what, size_t size)
+{
+  if (t0 >= 0)
+    printf("[dolphin] state %s: %.1f ms, %zu bytes\n", what, emscripten_get_now() - t0, size);
+}
+#else
+static double StateTimerStart() { return -1.0; }
+static void StateTimerEnd(double, const char*, size_t) {}
+#endif
+
 size_t retro_serialize_size(void)
 {
   size_t size = 0;
-
   Core::System& system = Core::System::GetInstance();
   if (!Core::IsRunning(system))
     return 0;
-
-  AsyncRequests* ar = AsyncRequests::GetInstance();
-
-  if (system.IsDualCoreMode())
-    ar->SetPassthrough(true);
-
-  Core::RunOnCPUThread(Core::System::GetInstance(), [&] {
+  const double t0 = StateTimerStart();
+  RunStateOp(system, [&] {
     PointerWrap p((u8**)&size, sizeof(size_t), PointerWrap::Mode::Measure);
-    State::DoState(Core::System::GetInstance(), p);
-    }, true);  // wait = true
-
-  if (system.IsDualCoreMode())
-    ar->SetPassthrough(false);
-
+    State::DoState(system, p);
+  });
+  StateTimerEnd(t0, "measure", size);
   return size;
 }
 
@@ -586,27 +860,12 @@ bool retro_serialize(void* data, size_t size)
   Core::System& system = Core::System::GetInstance();
   if (!Core::IsRunning(system))
     return false;
-
-  AsyncRequests* ar = AsyncRequests::GetInstance();
-
-  if (system.IsDualCoreMode())
-    ar->SetPassthrough(true);
-
-  const bool was_cpu = Core::IsCPUThread();
-  if (!was_cpu)
-    Core::DeclareAsCPUThread();
-
-  Core::RunOnCPUThread(Core::System::GetInstance(), [&] {
+  const double t0 = StateTimerStart();
+  RunStateOp(system, [&] {
     PointerWrap p((u8**)&data, size, PointerWrap::Mode::Write);
-    State::DoState(Core::System::GetInstance(), p);
-  }, true);
-
-  if (!was_cpu)
-    Core::UndeclareAsCPUThread();
-
-  if (system.IsDualCoreMode())
-    ar->SetPassthrough(false);
-
+    State::DoState(system, p);
+  });
+  StateTimerEnd(t0, "write", size);
   return true;
 }
 
@@ -615,27 +874,10 @@ bool retro_unserialize(const void* data, size_t size)
   Core::System& system = Core::System::GetInstance();
   if (!Core::IsRunning(system))
     return false;
-
-  AsyncRequests* ar = AsyncRequests::GetInstance();
-
-  if (system.IsDualCoreMode())
-    ar->SetPassthrough(true);
-
-  const bool was_cpu = Core::IsCPUThread();
-  if (!was_cpu)
-    Core::DeclareAsCPUThread();
-
-  Core::RunOnCPUThread(Core::System::GetInstance(), [&] {
+  RunStateOp(system, [&] {
     PointerWrap p((u8**)&data, size, PointerWrap::Mode::Read);
-    State::DoState(Core::System::GetInstance(), p);
-  }, true);
-
-  if (!was_cpu)
-    Core::UndeclareAsCPUThread();
-
-  if (system.IsDualCoreMode())
-    ar->SetPassthrough(false);
-
+    State::DoState(system, p);
+  });
   return true;
 }
 

@@ -1180,7 +1180,15 @@ float4 DecodePixel(int val)
 
   ss << "\n";
 
-  if (api_type == APIType::Metal)
+#ifdef __EMSCRIPTEN__
+  // WebGPU (reports Metal conventions): palette rows in an r16uint texture.
+  const bool web = api_type == APIType::Metal;
+#else
+  const bool web = false;
+#endif
+  if (web)
+    ss << "SAMPLER_BINDING(0) uniform usampler2D samp0;\n";
+  else if (api_type == APIType::Metal)
     ss << "SSBO_BINDING(0) readonly buffer Palette { uint16_t palette[]; };\n";
   else
     ss << "TEXEL_BUFFER_BINDING(0) uniform usamplerBuffer samp0;\n";
@@ -1205,7 +1213,9 @@ float4 DecodePixel(int val)
   ss << "void main() {\n";
   ss << "  float3 coords = v_tex0;\n";
   ss << "  int src = int(round(texture(samp1, coords).r * multiplier));\n";
-  if (api_type == APIType::Metal)
+  if (web)
+    ss << "  src = int(texelFetch(samp0, int2(src & 255, texel_buffer_offset >> 8), 0).r);\n";
+  else if (api_type == APIType::Metal)
     ss << "  src = int(palette[uint(src)]);\n";
   else
     ss << "  src = int(texelFetch(samp0, src + texel_buffer_offset).r);\n";

@@ -233,19 +233,26 @@ static struct retro_input_descriptor descWiimoteSideways[] = {
     {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_UP, "Up"},
     {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_DOWN, "Down"},
     {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT, "Right"},
-    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B, "1"},
-    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, "2"},
+    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B, "2"},
+    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y, "1"},
+    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A, "1"},
     {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X, "A"},
-    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y, "B"},
+    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L, "B"},
     {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2, "Shake Wiimote"},
+    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R, "Shake Wiimote"},
+    {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L2, "Tilt (with right stick)"},
     {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "+"},
     {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "-"},
     //{0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3, "Sideways Toggle"}, // see: HOTKEY_SIDEWAYS_TOGGLE
     {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R3, "Home"},
     {0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X,
-    "Tilt Left/Right"},
+    "Left/Right (as the D-pad)"},
     {0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_Y,
-    "Tilt Forward/Backward"},
+    "Up/Down (as the D-pad)"},
+    {0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X,
+    "Pointer / Tilt Left/Right (with LT)"},
+    {0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y,
+    "Pointer / Tilt Forward/Backward (with LT)"},
     {0},
 };
 
@@ -1218,6 +1225,106 @@ void retro_set_input_state(retro_input_state_t cb)
   Libretro::Input::input_cb = cb;
 }
 
+// Per-game control choices, by the first three characters of the game ID
+// (the title, any region). Dolphin's game database doesn't say how a game is
+// held, so this is a hand-picked list of well-known games.
+static std::string game_id_prefix()
+{
+  const std::string& id = SConfig::GetInstance().GetGameID();
+  return id.size() >= 3 ? id.substr(0, 3) : std::string();
+}
+static bool s_ports_set_without_game_id = false;
+
+// The Automatic Wiimote device: how each known game is played best with a
+// modern gamepad. 0 = not listed (the port's own device).
+static unsigned auto_wii_device(bool altGCPorts)
+{
+  static const std::pair<std::string_view, unsigned> games[] = {
+      // Sideways Wiimote
+      {"SMN", RETRO_DEVICE_WIIMOTE_SW},  // New Super Mario Bros. Wii
+      {"SUK", RETRO_DEVICE_WIIMOTE_SW},  // Kirby's Return to Dream Land
+      {"RK5", RETRO_DEVICE_WIIMOTE_SW},  // Kirby's Epic Yarn
+      {"RWL", RETRO_DEVICE_WIIMOTE_SW},  // Wario Land: Shake It!
+      {"R8P", RETRO_DEVICE_WIIMOTE_SW},  // Super Paper Mario
+      {"RPB", RETRO_DEVICE_WIIMOTE_SW},  // Pokemon Battle Revolution
+      {"SSQ", RETRO_DEVICE_WIIMOTE_SW},  // Mario Party 9
+      {"R7P", RETRO_DEVICE_WIIMOTE_SW},  // Punch-Out!!
+      {"REX", RETRO_DEVICE_WIIMOTE_SW},  // Excite Truck
+      // GameCube controller (supported by the game, and closest to a gamepad)
+      {"RMC", RETRO_DEVICE_GC_ON_WII},  // Mario Kart Wii
+      {"RSB", RETRO_DEVICE_GC_ON_WII},  // Super Smash Bros. Brawl
+      {"SNC", RETRO_DEVICE_GC_ON_WII},  // Sonic Colors
+      {"STK", RETRO_DEVICE_GC_ON_WII},  // Tatsunoko vs. Capcom
+      // Wiimote + Nunchuk
+      {"SF8", RETRO_DEVICE_WIIMOTE_NC},  // Donkey Kong Country Returns
+      {"RMG", RETRO_DEVICE_WIIMOTE_NC},  // Super Mario Galaxy
+      {"SB4", RETRO_DEVICE_WIIMOTE_NC},  // Super Mario Galaxy 2
+      {"RZD", RETRO_DEVICE_WIIMOTE_NC},  // Zelda: Twilight Princess (Wii)
+      {"RM3", RETRO_DEVICE_WIIMOTE_NC},  // Metroid Prime 3: Corruption
+      {"R3M", RETRO_DEVICE_WIIMOTE_NC},  // Metroid Prime Trilogy
+      {"ROW", RETRO_DEVICE_WIIMOTE_NC},  // Okami
+      {"RB4", RETRO_DEVICE_WIIMOTE_NC},  // Resident Evil 4: Wii Edition
+      {"RNH", RETRO_DEVICE_WIIMOTE_NC},  // No More Heroes
+      {"RUY", RETRO_DEVICE_WIIMOTE_NC},  // No More Heroes 2
+      {"R4Q", RETRO_DEVICE_WIIMOTE_NC},  // Mario Strikers Charged
+      {"R2V", RETRO_DEVICE_WIIMOTE_NC},  // Sin & Punishment: Star Successor
+      {"R9I", RETRO_DEVICE_WIIMOTE_NC},  // Pikmin (New Play Control)
+      {"R92", RETRO_DEVICE_WIIMOTE_NC},  // Pikmin 2 (New Play Control)
+      // Classic Controller
+      {"SX4", RETRO_DEVICE_WIIMOTE_CC},      // Xenoblade Chronicles
+      {"RMH", RETRO_DEVICE_WIIMOTE_CC},      // Monster Hunter Tri
+      {"RFE", RETRO_DEVICE_WIIMOTE_CC},      // Fire Emblem: Radiant Dawn
+      {"SJB", RETRO_DEVICE_WIIMOTE_CC_PRO},  // GoldenEye 007
+      // MotionPlus
+      {"RZT", RETRO_DEVICE_WIIMOTE_MP},     // Wii Sports Resort
+      {"SOU", RETRO_DEVICE_WIIMOTE_MP_NC},  // Zelda: Skyward Sword
+  };
+  const std::string prefix = game_id_prefix();
+  for (const auto& [game, id] : games)
+  {
+    if (prefix == game)
+      return (id == RETRO_DEVICE_GC_ON_WII && altGCPorts) ? 0 : id;
+  }
+  return 0;
+}
+
+namespace Libretro
+{
+namespace Input
+{
+// GameCube camera stick left/right swapped for this game (option, or the
+// per-game list when Automatic). Only games where the C-stick turns the camera.
+static bool gc_camera_x_inverted()
+{
+  const std::string choice =
+      Libretro::Options::GetCached<std::string>(Libretro::Options::sysconf::GC_CAMERA_X, "auto");
+  if (choice == "inverted")
+    return true;
+  if (choice == "normal")
+    return false;
+  static const std::string_view games[] = {
+      "GZL",  // The Legend of Zelda: The Wind Waker
+      "GZ2",  // The Legend of Zelda: Twilight Princess (GameCube)
+  };
+  const std::string prefix = game_id_prefix();
+  return std::find(std::begin(games), std::end(games), prefix) != std::end(games);
+}
+
+void OnGameIdKnown()
+{
+  if (!s_ports_set_without_game_id)
+    return;
+  s_ports_set_without_game_id = false;
+  for (unsigned port = 0; port < 8; port++)
+  {
+    if (frontend_types[port] != RETRO_DEVICE_NONE)
+      retro_set_controller_port_device(port, frontend_types[port]);
+  }
+  UpdateInputDescriptors();
+}
+}  // namespace Input
+}  // namespace Libretro
+
 /// The device the Wiimote device option puts on a Wii port, or the frontend's
 /// choice when the option leaves it to each port.
 static unsigned wii_port_device(unsigned device, bool altGCPorts)
@@ -1240,6 +1347,12 @@ static unsigned wii_port_device(unsigned device, bool altGCPorts)
   const std::string choice =
       Libretro::Options::GetCached<std::string>(Libretro::Options::wiimote::DEFAULT_DEVICE);
 
+  if (choice == "auto")
+  {
+    const unsigned id = auto_wii_device(altGCPorts);
+    return id ? id : device;
+  }
+
   for (const auto& [name, id] : devices)
   {
     // With the alternative GC ports, GameCube controllers have ports 5-8 to themselves.
@@ -1259,6 +1372,8 @@ void retro_set_controller_port_device(unsigned port, unsigned device)
     return;
 
   Libretro::Input::frontend_types[port] = device;
+  if (device != RETRO_DEVICE_NONE && SConfig::GetInstance().GetGameID().empty())
+    s_ports_set_without_game_id = true;
   if (system.IsWii() && port < 4 && device != RETRO_DEVICE_NONE &&
       !Config::Get(Config::MAIN_BLUETOOTH_PASSTHROUGH_ENABLED))
     device = wii_port_device(device, altGCPorts);
@@ -1517,16 +1632,22 @@ void retro_set_controller_port_device_gc(unsigned port, unsigned device)
   gcMainStick->SetControlExpression(3, "`" + devAnalog + ":X0+`");  // Right
   gcCStick->SetControlExpression(0, "`" + devAnalog + ":Y1-`");     // Up
   gcCStick->SetControlExpression(1, "`" + devAnalog + ":Y1+`");     // Down
-  gcCStick->SetControlExpression(2, "`" + devAnalog + ":X1-`");     // Left
-  gcCStick->SetControlExpression(3, "`" + devAnalog + ":X1+`");     // Right
+  const bool cameraXInverted = Libretro::Input::gc_camera_x_inverted();
+  gcCStick->SetControlExpression(2, "`" + devAnalog + (cameraXInverted ? ":X1+`" : ":X1-`"));  // Left
+  gcCStick->SetControlExpression(3, "`" + devAnalog + (cameraXInverted ? ":X1-`" : ":X1+`"));  // Right
   gcDPad->SetControlExpression(0, "Up");                            // Up
   gcDPad->SetControlExpression(1, "Down");                          // Down
   gcDPad->SetControlExpression(2, "Left");                          // Left
   gcDPad->SetControlExpression(3, "Right");                         // Right
-  gcTriggers->SetControlExpression(0, "`" + devAnalog + ":Trigger0+`|(L2&!`" + devAnalog +
-                                      ":Trigger0+`)");  // L-trigger Full Press
-  gcTriggers->SetControlExpression(1, "`" + devAnalog + ":Trigger1+`|(R2&!`" + devAnalog +
-                                      ":Trigger1+`)");  // R-trigger Full Press
+  // The digital click needs the trigger (nearly) all the way down, as on the
+  // GameCube pad; without an analog reading (keyboard, digital triggers) L2/R2
+  // press it (`!` is 1 - x in Dolphin's expressions, hence the `> 0`: a
+  // half-pulled trigger must not count as a click). Sunshine's spray, for one,
+  // depends on the range in between.
+  gcTriggers->SetControlExpression(0, "(`" + devAnalog + ":Trigger0+` > 0.95)|(L2&!(`" + devAnalog +
+                                      ":Trigger0+` > 0))");  // L-trigger Full Press
+  gcTriggers->SetControlExpression(1, "(`" + devAnalog + ":Trigger1+` > 0.95)|(R2&!(`" + devAnalog +
+                                      ":Trigger1+` > 0))");  // R-trigger Full Press
   gcTriggers->SetControlExpression(2,
                                    "`" + devAnalog + ":Trigger0+`|L3");  // L-trigger Soft Press
   gcTriggers->SetControlExpression(3,
@@ -1754,10 +1875,13 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
       }
       else
       {
-        wmButtons->SetControlExpression(0, "X");  // A
-        wmButtons->SetControlExpression(1, "Y");  // B
-        wmButtons->SetControlExpression(2, "B");  // 1
-        wmButtons->SetControlExpression(3, "A");  // 2
+        // Sideways, laid out for a modern gamepad: 2 (jump in most sideways
+        // games) on the bottom face button, 1 (run / attack) on the left and
+        // right ones, A on top, B on the left shoulder.
+        wmButtons->SetControlExpression(0, "X");    // A
+        wmButtons->SetControlExpression(1, "L");    // B
+        wmButtons->SetControlExpression(2, "Y|A");  // 1
+        wmButtons->SetControlExpression(3, "B");    // 2
       }
 
       if (dsu_enabled)
@@ -1854,20 +1978,43 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
           if (wmAccelOff) wmAccelOff->SetControlExpression(i, "");
           if (wmGyroOff) wmGyroOff->SetControlExpression(i, "");
         }
-        wmTilt->SetControlExpression(0, "`" + devAnalog + ":Y0-`");  // Forward
-        wmTilt->SetControlExpression(1, "`" + devAnalog + ":Y0+`");  // Backward
-        wmTilt->SetControlExpression(2, "`" + devAnalog + ":X0-`");  // Left
-        wmTilt->SetControlExpression(3, "`" + devAnalog + ":X0+`");  // Right
+        if (device == RETRO_DEVICE_WIIMOTE_SW)
+        {
+          // Sideways: the left stick moves (with the D-pad, below); tilting is
+          // the right stick while LT is held.
+          wmTilt->SetControlExpression(0, "`" + devAnalog + ":Y1-` & L2");  // Forward
+          wmTilt->SetControlExpression(1, "`" + devAnalog + ":Y1+` & L2");  // Backward
+          wmTilt->SetControlExpression(2, "`" + devAnalog + ":X1-` & L2");  // Left
+          wmTilt->SetControlExpression(3, "`" + devAnalog + ":X1+` & L2");  // Right
+        }
+        else
+        {
+          wmTilt->SetControlExpression(0, "`" + devAnalog + ":Y0-`");  // Forward
+          wmTilt->SetControlExpression(1, "`" + devAnalog + ":Y0+`");  // Backward
+          wmTilt->SetControlExpression(2, "`" + devAnalog + ":X0-`");  // Left
+          wmTilt->SetControlExpression(3, "`" + devAnalog + ":X0+`");  // Right
+        }
       }
       wmButtons->SetControlExpression(4, "Select");                // -
       wmButtons->SetControlExpression(5, "Start");                 // +
     }
 
     wmButtons->SetControlExpression(6, "R3");  // Home
-    wmDPad->SetControlExpression(0, "Up");     // Up
-    wmDPad->SetControlExpression(1, "Down");   // Down
-    wmDPad->SetControlExpression(2, "Left");   // Left
-    wmDPad->SetControlExpression(3, "Right");  // Right
+    if (device == RETRO_DEVICE_WIIMOTE_SW)
+    {
+      // Sideways games move with the D-pad: the left stick too.
+      wmDPad->SetControlExpression(0, "Up|`" + devAnalog + ":Y0-`");     // Up
+      wmDPad->SetControlExpression(1, "Down|`" + devAnalog + ":Y0+`");   // Down
+      wmDPad->SetControlExpression(2, "Left|`" + devAnalog + ":X0-`");   // Left
+      wmDPad->SetControlExpression(3, "Right|`" + devAnalog + ":X0+`");  // Right
+    }
+    else
+    {
+      wmDPad->SetControlExpression(0, "Up");     // Up
+      wmDPad->SetControlExpression(1, "Down");   // Down
+      wmDPad->SetControlExpression(2, "Left");   // Left
+      wmDPad->SetControlExpression(3, "Right");  // Right
+    }
 
     f.irModifier = true;
     f.swingModifier = true;
@@ -1877,9 +2024,11 @@ void retro_set_controller_port_device_wii(unsigned port, unsigned device)
     f.irPassthrough = true;
     Libretro::Input::UpdateWiimoteMappings(f, port, device);
 
-    wmShake->SetControlExpression(0, bindMouse("R2", devMouse + ":Middle"));  // Wiimote shake X
-    wmShake->SetControlExpression(1, bindMouse("R2", devMouse + ":Middle"));  // Wiimote shake Y
-    wmShake->SetControlExpression(2, bindMouse("R2", devMouse + ":Middle"));  // Wiimote shake Z
+    // Sideways: shake on RB as well as RT (spin jumps, Kirby's abilities).
+    const char* shakeButton = device == RETRO_DEVICE_WIIMOTE_SW ? "R2|R" : "R2";
+    wmShake->SetControlExpression(0, bindMouse(shakeButton, devMouse + ":Middle"));  // Wiimote shake X
+    wmShake->SetControlExpression(1, bindMouse(shakeButton, devMouse + ":Middle"));  // Wiimote shake Y
+    wmShake->SetControlExpression(2, bindMouse(shakeButton, devMouse + ":Middle"));  // Wiimote shake Z
   }
 
   ControllerEmu::ControlGroup* wmOptions = wm->GetWiimoteGroup(WiimoteGroup::Options);

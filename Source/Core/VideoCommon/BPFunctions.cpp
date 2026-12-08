@@ -3,6 +3,11 @@
 
 #include "VideoCommon/BPFunctions.h"
 
+#ifdef __EMSCRIPTEN__
+#include <fmt/format.h>
+#include "Common/GL/GLUtil.h"
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <string_view>
@@ -307,6 +312,15 @@ bool ClearScreen(FramebufferManager* frame_buffer_manager, const MathUtil::Recta
                  bool color_enable, bool alpha_enable, bool z_enable, PixelFormat pixel_format,
                  u32 clear_color_ar, u32 clear_color_gb, u32 clear_z_value)
 {
+#ifdef __EMSCRIPTEN__
+  if (WebGLTraceActive())
+  {
+    const std::string line = fmt::format("clear ({},{})-({},{}) pe={:08x} cmode0={:08x} cmode1={:08x}",
+                                         rc.left, rc.top, rc.right, rc.bottom, bpmem.zcontrol.hex,
+                                         bpmem.blendmode.hex, bpmem.dstalpha.hex);
+    WebGLTrace(line.c_str());
+  }
+#endif
   // (1): Disable unused color channels
   if (pixel_format == PixelFormat::RGB8_Z24 || pixel_format == PixelFormat::RGB565_Z16 ||
       pixel_format == PixelFormat::Z24)

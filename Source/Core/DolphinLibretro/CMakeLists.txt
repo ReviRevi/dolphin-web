@@ -1,5 +1,10 @@
 
-add_library(dolphin_libretro SHARED
+if(EMSCRIPTEN)
+  set(DOLPHIN_LR_LIBTYPE STATIC)
+else()
+  set(DOLPHIN_LR_LIBTYPE SHARED)
+endif()
+add_library(dolphin_libretro ${DOLPHIN_LR_LIBTYPE}
   Audio.cpp
   Boot.cpp
   Host.cpp

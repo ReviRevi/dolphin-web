@@ -3,6 +3,10 @@
 
 #include "VideoCommon/VertexShaderManager.h"
 
+#ifdef __EMSCRIPTEN__
+#include "Common/GL/GLUtil.h"
+#endif
+
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -224,7 +228,20 @@ bool VertexShaderManager::UseVertexDepthRange()
 
   // We can't compute the depth range in the vertex shader if we don't support depth clamp.
   if (!g_backend_info.bSupportsDepthClamp)
+  {
+#ifdef __EMSCRIPTEN__
+    static const bool vertex_depth = WebGLDebugFlag("DOLPHIN_GL_VTXDEPTH", 1) != 0;
+    // WebGL rejects an inverted glDepthRange (near > far) and keeps the old range, which can
+    // hide everything. Map the depth in the vertex shader instead; without depth clamp,
+    // geometry outside the console's depth range clips instead of clamping.
+    if (vertex_depth && !g_backend_info.bSupportsReversedDepthRange &&
+        (xfmem.viewport.zRange < 0.0f || xfmem.viewport.zRange > xfmem.viewport.farZ))
+    {
+      return true;
+    }
+#endif
     return false;
+  }
 
   // We need a full depth range if a ztexture is used.
   if (bpmem.ztex2.op != ZTexOp::Disabled && !bpmem.zcontrol.early_ztest)
@@ -451,6 +468,7 @@ void VertexShaderManager::SetConstants(std::span<const std::string> textures,
 
     if (UseVertexDepthRange())
     {
+      WEBGL_STAT(vertex_depth_viewports, 1);
       // Oversized depth ranges are handled in the vertex shader. We need to reverse
       // the far value to use the reversed-Z trick.
       if (g_backend_info.bSupportsReversedDepthRange)

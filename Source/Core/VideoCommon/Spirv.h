@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -38,4 +39,7 @@ std::optional<CodeVector> CompileFragmentShader(std::string_view source_code, AP
 std::optional<CodeVector> CompileComputeShader(std::string_view source_code, APIType api_type,
                                                glslang::EShTargetLanguageVersion language_version,
                                                glslang::TShader::Includer* shader_includer);
+
+// Run only the preprocessor (macros, #if); returns the expanded source.
+std::optional<std::string> PreprocessShader(EShLanguage stage, std::string_view source);
 }  // namespace SPIRV

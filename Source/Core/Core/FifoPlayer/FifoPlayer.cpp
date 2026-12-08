@@ -259,6 +259,12 @@ public:
         break;
 
       case CPU::State::Running:
+#ifdef __LIBRETRO__
+        // libretro runs one frame per retro_run (RunSingleFrame), and frame
+        // stepping stops at VI fields, which a FIFO log doesn't program: stop
+        // after each FIFO frame instead.
+        cpu.Break();
+#endif
         break;
       }
     }

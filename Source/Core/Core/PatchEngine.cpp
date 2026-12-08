@@ -22,6 +22,10 @@
 #include "Common/Debug/MemoryPatches.h"
 #include "Common/IniFile.h"
 #include "Common/StringUtil.h"
+#ifdef __EMSCRIPTEN__
+#include <cstdio>
+#include "Common/GL/GLUtil.h"
+#endif
 
 #include "Core/AchievementManager.h"
 #include "Core/ActionReplay.h"
@@ -182,6 +186,22 @@ void LoadPatches()
   Common::IniFile localIni = sconfig.LoadLocalGameIni();
 
   LoadPatchSection("OnFrame", &s_on_frame, globalIni, localIni);
+#ifdef __EMSCRIPTEN__
+  // Speed patches Dolphin ships in its game INIs but leaves off, on by default
+  // here (globalThis.DOLPHIN_SPEED_PATCHES = 0 leaves them off), e.g.
+  // Twilight Princess's "Hyrule Field Speed Hack".
+  if (WebGLDebugFlag("DOLPHIN_SPEED_PATCHES", 1) != 0)
+  {
+    for (Patch& patch : s_on_frame)
+    {
+      if (!patch.enabled && patch.name.find("Speed Hack") != std::string::npos)
+      {
+        patch.enabled = true;
+        printf("[dolphin] enabled game patch: %s\n", patch.name.c_str());
+      }
+    }
+  }
+#endif
 
 #ifdef USE_RETRO_ACHIEVEMENTS
   AchievementManager::GetInstance().FilterApprovedPatches(s_on_frame, sconfig.GetGameID(),

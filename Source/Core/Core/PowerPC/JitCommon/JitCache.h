@@ -176,6 +176,10 @@ public:
   // This might return nullptr if there is no such block.
   JitBlock* GetBlockFromStartAddress(u32 em_address, CPUEmuFeatureFlags feature_flags);
 
+  // For the WebAssembly JIT's block chaining (looks blocks up itself).
+  JitBlock* const* GetFastBlockMapFallback() const { return m_fast_block_map_fallback.data(); }
+  bool UsesFastBlockMapFallback() const { return m_entry_points_ptr == nullptr; }
+
   // Get the normal entry for the block associated with the current program
   // counter. This will JIT code if necessary. (This is the reference
   // implementation; high-performance JITs will want to use a custom

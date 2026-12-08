@@ -2,6 +2,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
+#ifdef __EMSCRIPTEN__
+#include "Common/GL/GLUtil.h"
+#endif
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
+#include <algorithm>
 
 #include <span>
 #include <sstream>
@@ -39,6 +46,19 @@ void CachedInterpreter::Init()
   ResetFreeMemoryRanges();
 
   jo.enableBlocklink = false;
+#ifdef __EMSCRIPTEN__
+  // Longer blocks, like the native JITs: compile past conditional branches
+  // (they exit only when taken) and follow unconditional branches and calls.
+  // Block exits cost more than the code in short blocks.
+  if (WasmJitBlocksEnabled())
+  {
+    analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_CONDITIONAL_CONTINUE);
+    analyzer.SetOption(PPCAnalyst::PPCAnalyzer::OPTION_BRANCH_FOLLOW);
+    analyzer.SetBranchFollowingEnabled(true);
+    // DOLPHIN_WASM_JIT_FOLLOW: branches one block may follow (Dolphin's default 2).
+    analyzer.SetBranchFollowLimit(static_cast<u32>(std::max(0, WebGLDebugFlag("DOLPHIN_WASM_JIT_FOLLOW", 2))));
+  }
+#endif
 
   m_block_cache.Init();
 
@@ -52,14 +72,63 @@ void CachedInterpreter::Shutdown()
   m_block_cache.Shutdown();
 }
 
+#ifdef __EMSCRIPTEN__
+// Dispatcher counters, for telling why compiled code returns to the C++ loop:
+//   EJS_emulator.Module._dolphin_jit_stats() prints and resets them.
+static u64 s_stat_slices, s_stat_dispatches, s_stat_compiled, s_stat_interpreted, s_stat_misses;
+extern "C" EMSCRIPTEN_KEEPALIVE void dolphin_jit_stats()
+{
+  EM_ASM({ console.log('[jit] slices ' + $0 + ', dispatches ' + $1 + ' (' + ($1 / Math.max(1, $0)).toFixed(1) +
+                       ' per slice), into compiled code ' + $2 + ', interpreted blocks ' + $3 +
+                       ', new blocks ' + $4); },
+         double(s_stat_slices), double(s_stat_dispatches), double(s_stat_compiled),
+         double(s_stat_interpreted), double(s_stat_misses));
+  s_stat_slices = s_stat_dispatches = s_stat_compiled = s_stat_interpreted = s_stat_misses = 0;
+}
+#endif
+
 void CachedInterpreter::ExecuteOneBlock()
 {
+#ifdef __EMSCRIPTEN__
+  s_stat_dispatches++;
+#endif
   const u8* normal_entry = m_block_cache.Dispatch();
   if (!normal_entry)
   {
+#ifdef __EMSCRIPTEN__
+    s_stat_misses++;
+#endif
     Jit(m_ppc_state.pc);
     return;
   }
+
+#ifdef __EMSCRIPTEN__
+  if (*reinterpret_cast<const AnyCallback*>(normal_entry) == AnyCallbackCast(WasmEntry))
+  {
+    auto& entry = *reinterpret_cast<WasmEntryOperands*>(const_cast<u8*>(normal_entry) +
+                                                        sizeof(AnyCallback));
+    // calls: runs so far; above the threshold when compiled, waiting in a
+    // batch, or never to be compiled.
+    if (entry.fn == 0 && entry.calls < WASM_JIT_THRESHOLD && ++entry.calls == WASM_JIT_THRESHOLD)
+      CompileWasm(entry);
+    if (entry.fn != 0)
+    {
+      s_stat_compiled++;
+      // A table index is a function pointer in WebAssembly. A compiled block
+      // returns the next compiled block when it can (block chaining), and 0
+      // when the dispatcher has to take over (downcount ran out, the next
+      // block isn't compiled, an exception, ...).
+      using BlockFn = u32 (*)();
+      u32 fn = entry.fn;
+      do
+        fn = reinterpret_cast<BlockFn>(static_cast<uintptr_t>(fn))();
+      while (fn != 0);
+      return;
+    }
+    normal_entry += sizeof(AnyCallback) + sizeof(WasmEntryOperands);
+  }
+  s_stat_interpreted++;
+#endif
 
   auto& ppc_state = m_ppc_state;
   while (true)
@@ -97,6 +166,10 @@ void CachedInterpreter::Run()
     // Start new timing slice
     // NOTE: Exceptions may change PC
     core_timing.Advance();
+#ifdef __EMSCRIPTEN__
+    s_stat_slices++;
+    WasmJitSliceTick();
+#endif
 
     do
     {
@@ -129,6 +202,18 @@ s32 CachedInterpreter::EndBlock(PowerPC::PowerPCState& ppc_state,
                                     operands.num_fp_inst, ppc_state);
   if constexpr (profiled)
     JitBlock::ProfileData::EndProfiling(operands.profile_data, operands.downcount);
+  return 0;
+}
+
+s32 CachedInterpreter::EndBlockIfTaken(PowerPC::PowerPCState& ppc_state,
+                                       const EndBlockIfTakenOperands& operands)
+{
+  if (ppc_state.npc == operands.fallthrough_pc)
+    return sizeof(AnyCallback) + sizeof(operands);
+  ppc_state.pc = ppc_state.npc;
+  ppc_state.downcount -= operands.downcount;
+  PowerPC::UpdatePerformanceMonitor(operands.downcount, operands.num_load_stores,
+                                    operands.num_fp_inst, ppc_state);
   return 0;
 }
 
@@ -354,6 +439,10 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
   auto& cpu = m_system.GetCPU();
   auto& breakpoints = power_pc.GetBreakPoints();
 
+#ifdef __EMSCRIPTEN__
+  Write(WasmEntry, {0, 0, b});
+#endif
+
   if (IsProfilingEnabled())
     Write(StartProfiledBlock, {js.curBlock->profile_data.get()});
 
@@ -409,7 +498,30 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
       if (op.branchIsIdleLoop)
         Write(CheckIdle, {m_system.GetCoreTiming(), js.blockStart});
       if (op.canEndBlock)
-        WriteEndBlock();
+      {
+        const bool last = i + 1 >= code_block.m_num_instructions;
+        const UGeckoInstruction inst = op.inst;
+        const bool unconditional_bc = inst.OPCD == 16 && (inst.BO & BO_DONT_DECREMENT_FLAG) &&
+                                      (inst.BO & BO_DONT_CHECK_CONDITION);
+        const bool conditional_branch =
+            (inst.OPCD == 16 && !unconditional_bc) ||
+            (inst.OPCD == 19 && (inst.SUBOP10 == 16 || inst.SUBOP10 == 528) &&
+             !((inst.BO & BO_DONT_DECREMENT_FLAG) && (inst.BO & BO_DONT_CHECK_CONDITION)));
+        if (!last && (inst.OPCD == 18 || unconditional_bc) &&
+            m_code_buffer[i + 1].address == op.branchTo)
+        {
+          // followed branch: the block carries on at its target
+        }
+        else if (!last && conditional_branch && !IsProfilingEnabled())
+        {
+          Write(EndBlockIfTaken, {js.downcountAmount, js.numLoadStoreInst,
+                                  js.numFloatingPointInst, op.address + 4});
+        }
+        else
+        {
+          WriteEndBlock();
+        }
+      }
     }
   }
   if (code_block.m_broken)

@@ -33,6 +33,14 @@ s32 CachedInterpreter::EndBlock(std::ostream& stream, const EndBlockOperands<pro
   return sizeof(AnyCallback) + sizeof(operands);
 }
 
+s32 CachedInterpreter::EndBlockIfTaken(std::ostream& stream,
+                                       const EndBlockIfTakenOperands& operands)
+{
+  fmt::println(stream, "EndBlockIfTaken(downcount={}, fallthrough_pc=0x{:08x})",
+               operands.downcount, operands.fallthrough_pc);
+  return sizeof(AnyCallback) + sizeof(operands);
+}
+
 template <bool write_pc>
 s32 CachedInterpreter::Interpret(std::ostream& stream, const InterpretOperands& operands)
 {
@@ -114,6 +122,10 @@ std::size_t CachedInterpreter::Disassemble(const JitBlock& block, std::ostream& 
       LOOKUP_KV(CachedInterpreter::CheckFPU),
       LOOKUP_KV(CachedInterpreter::CheckBreakpoint),
       LOOKUP_KV(CachedInterpreter::CheckIdle),
+      LOOKUP_KV(CachedInterpreter::EndBlockIfTaken),
+#ifdef __EMSCRIPTEN__
+      LOOKUP_KV(CachedInterpreter::WasmEntry),
+#endif
   });
 
 #undef LOOKUP_KV

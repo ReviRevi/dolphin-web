@@ -358,6 +358,9 @@ size_t MemPhysical()
   system_info sysinfo;
   get_system_info(&sysinfo);
   return static_cast<size_t>(sysinfo.max_pages * B_PAGE_SIZE);
+#elif defined(__EMSCRIPTEN__)
+  // wasm32 address space is at most 4 GiB; there is no sysinfo().
+  return size_t{0xFFFFFFFF};
 #else
   struct sysinfo memInfo;
   sysinfo(&memInfo);

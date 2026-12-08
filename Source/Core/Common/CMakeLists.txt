@@ -232,6 +232,11 @@ else()
 endif()
 
 if(LIBRETRO AND SWITCH2)
+elseif(EMSCRIPTEN)
+  target_sources(common PRIVATE
+    Logging/ConsoleListenerNix.cpp
+    MemArenaEmscripten.cpp
+  )
 elseif(ANDROID)
   target_sources(common PRIVATE
     Logging/ConsoleListenerDroid.cpp
@@ -425,4 +430,12 @@ endif()
 if(LIBRETRO)
   target_include_directories(common PRIVATE ${CMAKE_SOURCE_DIR}/Externals/libretro-common/include)
   target_link_libraries(common PRIVATE dolphin_libretro_videocontexts)
+endif()
+
+if(EMSCRIPTEN)
+  # WebAssembly SIMD: lets the compiler vectorize texture decoding, hashing
+  # and vertex loops (all current browsers support it).
+  target_compile_options(common PRIVATE -msimd128)
+  target_compile_definitions(common PRIVATE XXH_VECTOR=0)
+  target_compile_options(common PRIVATE "SHELL:-include arm_neon.h")
 endif()

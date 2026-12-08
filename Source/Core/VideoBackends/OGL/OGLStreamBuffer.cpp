@@ -3,6 +3,11 @@
 
 #include "VideoBackends/OGL/OGLStreamBuffer.h"
 
+#include "Common/GL/GLUtil.h"
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
+
 #include "Common/Align.h"
 #include "Common/MathUtil.h"
 #include "Common/MemoryUtil.h"
@@ -315,7 +320,15 @@ public:
 
   ~BufferSubData() override { delete[] m_pointer; }
   std::pair<u8*, u32> Map(u32 size) override { return std::make_pair(m_pointer, 0); }
-  void Unmap(u32 used_size) override { glBufferSubData(m_buffertype, 0, used_size, m_pointer); }
+  void Unmap(u32 used_size) override
+  {
+    // Re-bind: the element-array binding is per-VAO and others may have been
+    // rebound since Map() (WebGL rejects the upload with "no buffer").
+    glBindBuffer(m_buffertype, m_buffer);
+    glBufferSubData(m_buffertype, 0, used_size, m_pointer);
+    WEBGL_STAT(buffer_uploads, 1);
+    WEBGL_STAT(buffer_kb, used_size >> 10);
+  }
   u8* m_pointer;
 };
 
@@ -337,15 +350,31 @@ public:
   std::pair<u8*, u32> Map(u32 size) override { return std::make_pair(m_pointer, 0); }
   void Unmap(u32 used_size) override
   {
+    glBindBuffer(m_buffertype, m_buffer);
     glBufferData(m_buffertype, used_size, m_pointer, GL_STREAM_DRAW);
+    WEBGL_STAT(buffer_uploads, 1);
+    WEBGL_STAT(buffer_kb, used_size >> 10);
   }
 
   u8* m_pointer;
 };
 
 // Chooses the best streaming method based on the supported extensions and known issues
+#ifdef __EMSCRIPTEN__
+EM_JS(int, dolphin_gl_stream_mode, (), {
+  var v = globalThis.DOLPHIN_GL_STREAM;
+  return v === undefined ? 0 : (v | 0);
+});
+#endif
+
 std::unique_ptr<StreamBuffer> StreamBuffer::Create(u32 type, u32 size)
 {
+#ifdef __EMSCRIPTEN__
+  // A/B switch for WebGL: 0 = glBufferSubData into one buffer (default),
+  // 1 = glBufferData (orphan: a fresh allocation per upload).
+  if (dolphin_gl_stream_mode() == 1)
+    return std::make_unique<BufferData>(type, size);
+#endif
   // without basevertex support, only streaming methods whith uploads everything to zero works fine:
   if (!g_ogl_config.bSupportsGLBaseVertex)
   {

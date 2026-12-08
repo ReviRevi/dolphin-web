@@ -3,6 +3,11 @@
 #include "VideoBackends/Vulkan/VulkanLoader.h"
 #endif
 #include "DolphinLibretro/Video.h"
+#ifdef __EMSCRIPTEN__
+#include "Common/GL/GLUtil.h"
+#include "VideoBackends/WebGPU/WGPUBackend.h"
+#include "VideoCommon/Present.h"
+#endif
 
 #include <cassert>
 #include <memory>
@@ -207,6 +212,39 @@ bool SetHWRender(retro_hw_context_type type, const int version_major, const int 
       }
       INFO_LOG_FMT(VIDEO, "Video - SetHWRender - using {}", api_name);
       Config::SetBase(Config::MAIN_GFX_BACKEND, "OGL");
+#ifdef __EMSCRIPTEN__
+      // Experimental: render with WebGPU and hand the picture to RetroArch's GL
+      // framebuffer at present (globalThis.DOLPHIN_WEBGPU = 1).
+      // Only when its device is ready (it's created asynchronously from
+      // startup): if the browser has no usable adapter, stay on WebGL.
+      if (WebGLDebugFlag("DOLPHIN_WEBGPU", 0) != 0 && (WGPU::Kick(), WGPU::IsReady()))
+      {
+        Config::SetBase(Config::MAIN_GFX_BACKEND, "WebGPU");
+        VideoBackendBase::ActivateBackend("WebGPU");
+        // Ubershaders: the GPU has room to spare, and they draw effects whose
+        // specialized pipeline is still being created (instead of skipping
+        // them). globalThis.DOLPHIN_UBERSHADERS = 1 (default): hybrid
+        // (ubershader until the specialized pipeline is ready), 2: ubershaders
+        // only, 0: the core option's mode. On the current layer, above the
+        // option's base value.
+        const int uber = WebGLDebugFlag("DOLPHIN_UBERSHADERS", 1);
+        if (uber == 1 || uber == 2)
+        {
+          Config::SetCurrent(Config::GFX_SHADER_COMPILATION_MODE,
+                             uber == 2 ? ShaderCompilationMode::SynchronousUberShaders :
+                                         ShaderCompilationMode::AsynchronousUberShaders);
+          INFO_LOG_FMT(VIDEO, "WebGPU: ubershaders ({})", uber == 2 ? "exclusive" : "hybrid");
+        }
+        // Save states without the texture cache's EFB/XFB copies: WebGPU reads
+        // GPU memory back asynchronously, so the texels saved were stale
+        // (whatever an earlier readback left) and only made each state larger
+        // and slower (a GPU copy per texture while the game is paused). After
+        // a load the game redraws its copies, as with Dolphin's own setting
+        // off. globalThis.DOLPHIN_STATE_TEXTURES = 1 keeps them.
+        if (WebGLDebugFlag("DOLPHIN_STATE_TEXTURES", 0) == 0)
+          Config::SetCurrent(Config::GFX_SAVE_TEXTURE_CACHE_TO_STATE, false);
+      }
+#endif
       success = true;
     }
     else
@@ -556,6 +594,22 @@ bool Video_InitializeBackend()
     return false;
   }
 
+#ifdef __EMSCRIPTEN__
+  if (Config::Get(Config::MAIN_GFX_BACKEND) == "WebGPU")
+  {
+    // GPU worker: WebGPU and the GPU loop in their own thread (dual core only).
+    if (WGPU::WantGpuWorker() && WGPU::StartGpuWorker())
+      Core::System::GetInstance().GetFifo().SetGpuWorker(true);
+    WGPU::g_surface_width = static_cast<int>(GetAdjustedBaseWidth()) * efbScale;
+    WGPU::g_surface_height = static_cast<int>(GetAdjustedBaseHeight()) * efbScale;
+    WGPU::g_get_frontend_framebuffer = [] {
+      return static_cast<unsigned>(hw_render.get_current_framebuffer());
+    };
+    WGPU::g_frontend_present = [](int w, int h) {
+      video_cb(VideoCommon::g_is_duplicate_frame ? nullptr : RETRO_HW_FRAME_BUFFER_VALID, w, h, 0);
+    };
+  }
+#endif
   // this calls InitializeGLExtensions, FillBackendInfo and InitializeShared internally
   return g_video_backend->Initialize(wsi);
 }

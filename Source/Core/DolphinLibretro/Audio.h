@@ -19,6 +19,9 @@ static constexpr unsigned int LEGACY_DEFAULT_SAMPLE_RATE = 32000;
 
 void Reset();
 void Init();
+#ifdef __EMSCRIPTEN__
+void DrainPendingAudio();  // main thread: samples the CPU thread queued
+#endif
 unsigned int GetCoreSampleRate();
 unsigned int GetRetroSampleRate();
 unsigned int GetActiveSampleRate();

@@ -3,6 +3,11 @@
 
 #include "Core/Core.h"
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include <emscripten/threading.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <functional>
@@ -456,6 +461,17 @@ static void FifoPlayerThread(Core::System& system, const std::optional<std::stri
 
     CPUSetInitialExecutionState(system);
 
+#ifdef __LIBRETRO__
+    // Single core: retro_run drives the injected FIFO core one frame at a time
+    // (CPUManager::RunSingleFrame); don't enter the blocking loop. The core
+    // has to outlive this function.
+    if (!system.IsDualCoreMode())
+    {
+      static std::unique_ptr<CPUCoreBase> s_fifo_cpu_core;
+      s_fifo_cpu_core = std::move(cpu_core);
+      return;
+    }
+#endif
     system.GetCPU().Run();
 
     system.GetPowerPC().InjectExternalCPUCore(nullptr);
@@ -951,8 +967,19 @@ void RunOnCPUThread(Core::System& system, Common::MoveOnlyFunction<void()> funct
   if (wait_for_completion)
   {
     // Periodically yield to the UI thread, so we don't deadlock.
+    int waited_ms = 0;
     while (!cpu_thread_job_finished.WaitFor(std::chrono::milliseconds(10)))
+    {
       Host_YieldToUI();
+#ifdef __EMSCRIPTEN__
+      if (emscripten_is_main_runtime_thread())
+        emscripten_main_thread_process_queued_calls();
+#endif
+#ifdef __EMSCRIPTEN__
+      if ((waited_ms += 10) == 2000)
+        EM_ASM({ console.warn('[dolphin] watchdog: a CPU-thread job has not finished after 2 s'); console.trace(); });
+#endif
+    }
   }
 #endif
 }

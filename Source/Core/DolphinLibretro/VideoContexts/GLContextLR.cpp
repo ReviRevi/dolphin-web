@@ -1,3 +1,4 @@
+#include "Common/GL/GLUtil.h"
 #include "GLContextLR.h"
 #include "Common/Logging/Log.h"
 #include "Core/Config/MainSettings.h"
@@ -20,6 +21,10 @@
 
 #if defined(HAVE_X11)
 #include "Common/DynamicLibrary.h"
+#endif
+
+#if defined(__EMSCRIPTEN__)
+#include <emscripten/html5_webgl.h>
 #endif
 
 namespace
@@ -312,6 +317,13 @@ GLContextLR::~GLContextLR() = default;
 
 void* GLContextLR::GetFuncAddress(const std::string& name)
 {
+#if defined(__EMSCRIPTEN__)
+  // The generic emscripten GetProcAddress resolves some core GLES3 entry points
+  // (e.g. glGenQueries) to their WebGL1 EXT variants, which don't exist on a
+  // WebGL2 context. Ask for the WebGL2 implementation first.
+  if (void* p = emscripten_webgl2_get_proc_address(name.c_str()))
+    return p;
+#endif
   return (void*)Libretro::Video::hw_render.get_proc_address(name.c_str());
 }
 
@@ -345,8 +357,28 @@ bool GLContextLR::Initialize(const WindowSystemInfo& wsi, bool stereo, bool core
   return true;
 }
 
+static bool s_scissor_released = false;
+
+// Called at the start of each frame, on the frontend's GL thread.
+extern "C" void LibretroGLReacquireState()
+{
+  if (!s_scissor_released)
+    return;
+  s_scissor_released = false;
+  glEnable(GL_SCISSOR_TEST);
+}
+
 void GLContextLR::Swap()
 {
+#ifdef __EMSCRIPTEN__
+  WebGLBatchFlush();  // recorded WebGL calls must run before the frontend draws the frame
+#endif
+  // Dolphin keeps the scissor test on all the time (OGLGfx); the frontend
+  // draws the frame onto the screen without setting it, so a scissor left at
+  // the game's size clipped the picture to its lower-left corner whenever
+  // the screen was larger than the game's frame (phones, big windows).
+  glDisable(GL_SCISSOR_TEST);
+  s_scissor_released = true;
   Libretro::Video::video_cb(VideoCommon::g_is_duplicate_frame ? nullptr : RETRO_HW_FRAME_BUFFER_VALID,
         m_backbuffer_width, m_backbuffer_height, 0);
 }

@@ -1,0 +1,11 @@
+add_library(videowebgpu
+  WGPUBackend.cpp
+  WGPUBackend.h
+)
+target_link_libraries(videowebgpu
+PUBLIC
+  common
+  videocommon
+PRIVATE
+  glslang
+)

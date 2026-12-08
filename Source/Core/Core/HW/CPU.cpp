@@ -3,6 +3,11 @@
 
 #include "Core/HW/CPU.h"
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include <emscripten/threading.h>
+#endif
+
 #include <condition_variable>
 #include <mutex>
 #include <queue>
@@ -20,6 +25,7 @@
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
 #include "Core/TimePlayed.h"
+#include "VideoCommon/CommandProcessor.h"
 #include "VideoCommon/Fifo.h"
 #ifdef __LIBRETRO__
 #include "VideoCommon/AsyncRequests.h"
@@ -259,6 +265,52 @@ void CPUManager::RunAdjacentSystems(bool running)
     AudioCommon::SetSoundStreamRunning(m_system, running);
 }
 
+void CPUManager::WaitForCPUThreadIdle(std::unique_lock<std::mutex>& state_lock)
+{
+#ifdef __EMSCRIPTEN__
+  // In dual core the GPU work only runs when the browser's main thread runs the
+  // GPU loop. If the CPU thread is blocked on the GPU (an EFB peek, a full FIFO,
+  // a swap) a plain wait here would deadlock and freeze the page, so keep
+  // servicing the GPU while waiting. With the GPU worker, just wait. Either
+  // way, say so in the console if it takes suspiciously long.
+  if (m_system.IsDualCoreMode() && emscripten_is_main_browser_thread())
+  {
+    const bool pump = !m_system.GetFifo().UsesGpuWorker();
+    const double t0 = emscripten_get_now();
+    bool warned = false;
+    while (m_state_cpu_thread_active)
+    {
+      if (pump)
+      {
+        state_lock.unlock();
+        m_system.GetFifo().RunGpuLoopUntilCPUIdle(2);
+        state_lock.lock();
+      }
+      else
+      {
+        m_state_cpu_idle_cvar.wait_for(state_lock, std::chrono::milliseconds(2));
+        state_lock.unlock();
+        emscripten_main_thread_process_queued_calls();
+        state_lock.lock();
+      }
+      if (!warned && emscripten_get_now() - t0 > 2000)
+      {
+        warned = true;
+        EM_ASM({
+          console.warn('[dolphin] watchdog: waiting over 2 s for the CPU thread to pause (state ' + $0 +
+                       ', fifo distance ' + $1 + ')');
+          console.trace();
+        }, static_cast<int>(m_state),
+           static_cast<int>(m_system.GetCommandProcessor().GetFifo().CPReadWriteDistance.load()));
+      }
+    }
+    return;
+  }
+#endif
+  while (m_state_cpu_thread_active)
+    m_state_cpu_idle_cvar.wait(state_lock);
+}
+
 void CPUManager::Stop()
 {
   // Change state and wait for it to be acknowledged.
@@ -281,6 +333,14 @@ bool CPUManager::IsStepping() const
 {
   return m_state == State::Stepping;
 }
+
+#ifdef __LIBRETRO__
+bool CPUManager::IsCPUThreadIdle()
+{
+  std::lock_guard state_lock(m_state_change_lock);
+  return !m_state_cpu_thread_active;
+}
+#endif
 
 State CPUManager::GetState() const
 {
@@ -337,10 +397,7 @@ void CPUManager::SetStepping(bool stepping)
     SetStateLocked(State::Stepping);
 
     if (!Core::IsCPUThread())
-    {
-      while (m_state_cpu_thread_active)
-        m_state_cpu_idle_cvar.wait(state_lock);
-    }
+      WaitForCPUThreadIdle(state_lock);
 
     RunAdjacentSystems(false);
   }
@@ -387,10 +444,7 @@ bool CPUManager::PauseAndLock()
   const bool was_unpaused = m_state == State::Running;
   SetStateLocked(State::Stepping);
 
-  while (m_state_cpu_thread_active)
-  {
-    m_state_cpu_idle_cvar.wait(state_lock);
-  }
+  WaitForCPUThreadIdle(state_lock);
 
   state_lock.unlock();
 

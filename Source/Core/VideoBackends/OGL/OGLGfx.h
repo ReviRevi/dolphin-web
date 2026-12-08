@@ -82,6 +82,8 @@ public:
 
   // Invalidates a cached texture binding. Required for texel buffers when they borrow the units.
   void InvalidateTextureBinding(u32 index) { m_bound_textures[index] = nullptr; }
+  // WebGL: unbind textures that are attached to the current framebuffer.
+  void BreakFeedbackLoops();
 
   // The shared framebuffer exists for copying textures when extensions are not available. It is
   // slower, but the only way to do these things otherwise.

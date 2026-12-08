@@ -1,3 +1,4 @@
+#include "Common/GL/GLUtil.h"
 #include <cstdio>
 #include <libretro.h>
 #include <string>
@@ -388,7 +389,7 @@ bool retro_load_game(const struct retro_game_info* game)
             core::CPU_CORE,
             static_cast<int>(PowerPC::DefaultCPUCore()))));
 
-#if defined(_DEBUG) || defined(__SWITCH2__)
+#if defined(_DEBUG) || defined(__SWITCH2__) || defined(__EMSCRIPTEN__)
   Config::SetBase(Config::MAIN_FASTMEM, false);
   Config::SetBase(Config::MAIN_FASTMEM_ARENA, false);
 #else
@@ -404,8 +405,19 @@ bool retro_load_game(const struct retro_game_info* game)
                      Libretro::GetOption<bool>(audio::DSP_HLE, /*def=*/true));
 
   // dual core (true) or single core (false)
+#if defined(__EMSCRIPTEN__)
+  // WebAssembly: run the whole emulator inside retro_run on the browser's main
+  // loop. Dual-core mode would block the main thread waiting on workers, and
+  // worker filesystem calls are proxied to the main thread -> deadlock risk.
+  // Experimental: globalThis.DOLPHIN_DUALCORE = 1 runs the CPU on its own thread
+  // (a worker) while retro_run does the GPU work on the main thread.
+  Config::SetBase(Config::MAIN_CPU_THREAD, WebGLDebugFlag("DOLPHIN_DUALCORE", 0) != 0);
+  if (Config::Get(Config::MAIN_CPU_CORE) != PowerPC::CPUCore::Interpreter)
+    Config::SetBase(Config::MAIN_CPU_CORE, PowerPC::CPUCore::CachedInterpreter);
+#else
   Config::SetBase(Config::MAIN_CPU_THREAD,
     Libretro::GetOption<bool>(core::MAIN_CPU_THREAD, /*def=*/true));
+#endif
 
   // Dual core's GPU thread kept in step with the CPU thread (Dolphin's "Synchronize GPU Thread").
   Config::SetBase(Config::MAIN_SYNC_GPU,
@@ -872,9 +884,15 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info* i
   return retro_load_game(gc_slot);
 }
 
+#ifdef __EMSCRIPTEN__
+extern "C" void LibretroFinishFrameInFlight();  // Main.cpp (C linkage there)
+#endif
 void retro_unload_game(void)
 {
   auto& system = Core::System::GetInstance();
+#ifdef __EMSCRIPTEN__
+  LibretroFinishFrameInFlight();
+#endif
 
   if (Core::IsRunning(system))
   {

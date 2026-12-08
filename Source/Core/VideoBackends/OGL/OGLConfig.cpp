@@ -12,6 +12,7 @@
 
 #include "Common/Assert.h"
 #include "Common/GL/GLContext.h"
+#include "Common/GL/GLUtil.h"
 #include "Common/GL/GLExtensions/GLExtensions.h"
 #include "Common/MsgHandler.h"
 
@@ -24,6 +25,37 @@
 
 #ifdef __LIBRETRO__
 #include "DolphinLibretro/Common/Options.h"
+#endif
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+EM_JS(int, dolphin_webgl_enable_ext, (const char* name), {
+  try {
+    return GLctx && GLctx.getExtension(UTF8ToString(name)) ? 1 : 0;
+  } catch (e) {
+    return 0;
+  }
+});
+EM_JS(int, dolphin_webgl_enable_dual_source, (), {
+  try {
+    if (!GLctx || !GLctx.getExtension("WEBGL_blend_func_extended"))
+      return 0;
+    var src = "#version 300 es\n#extension GL_EXT_blend_func_extended : require\n" +
+              "precision highp float;\n" +
+              "layout(location = 0, index = 0) out vec4 ocol0;\n" +
+              "layout(location = 0, index = 1) out vec4 ocol1;\n" +
+              "void main() { ocol0 = vec4(1.0); ocol1 = vec4(0.5); }\n";
+    var sh = GLctx.createShader(GLctx.FRAGMENT_SHADER);
+    GLctx.shaderSource(sh, src);
+    GLctx.compileShader(sh);
+    var ok = GLctx.getShaderParameter(sh, GLctx.COMPILE_STATUS);
+    if (!ok) console.warn("[dolphin] WEBGL_blend_func_extended test shader failed: " + GLctx.getShaderInfoLog(sh));
+    GLctx.deleteShader(sh);
+    return ok ? 1 : 0;
+  } catch (e) {
+    return 0;
+  }
+});
 #endif
 
 namespace OGL
@@ -287,6 +319,18 @@ bool PopulateConfig(GLContext* m_main_gl_context)
 
   g_backend_info.bSupportsDualSourceBlend = (GLExtensions::Supports("GL_ARB_blend_func_extended") ||
                                              GLExtensions::Supports("GL_EXT_blend_func_extended"));
+#ifdef __EMSCRIPTEN__
+  // WebGL: dual-source blending comes from WEBGL_blend_func_extended. Without
+  // it, draws that write a constant destination alpha blend with that constant
+  // instead of the fragment's alpha (menus can vanish). Enabled only if a test
+  // shader using it compiles; DOLPHIN_GL_DUALSRC=0 turns it off.
+  g_backend_info.bSupportsDualSourceBlend =
+      WebGLDebugFlag("DOLPHIN_GL_DUALSRC", 1) != 0 && dolphin_webgl_enable_dual_source() != 0;
+  INFO_LOG_FMT(VIDEO, "WebGL dual-source blending: {}",
+               g_backend_info.bSupportsDualSourceBlend ? "yes" : "no");
+  WebGLInstallCallFilter(WebGLDebugFlag("DOLPHIN_GL_FILTER", 1) != 0,
+                         WebGLDebugFlag("DOLPHIN_GL_BATCH", 1) != 0);
+#endif
   g_backend_info.bSupportsPrimitiveRestart =
       !DriverDetails::HasBug(DriverDetails::BUG_PRIMITIVE_RESTART) &&
       ((GLExtensions::Version() >= 310) || GLExtensions::Supports("GL_NV_primitive_restart"));
@@ -394,6 +438,20 @@ bool PopulateConfig(GLContext* m_main_gl_context)
     // TODO: Implement support for GL_EXT_clip_cull_distance when there is an extension for
     // depth clamping.
     g_backend_info.bSupportsDepthClamp = false;
+#ifdef __EMSCRIPTEN__
+    // WebGL has both: EXT_depth_clamp and WEBGL_clip_cull_distance. Without depth
+    // clamping, geometry at the edge of an oversized console depth range (zRange
+    // 16777216) is clipped away (Mario Superstar Baseball's menu UI). Clip
+    // distances emulate the console's near/far clipping when available; if not,
+    // such geometry is clamped instead of clipped. DOLPHIN_GL_DEPTHCLAMP=0 turns
+    // it off.
+    g_backend_info.bSupportsDepthClamp = WebGLDebugFlag("DOLPHIN_GL_DEPTHCLAMP", 1) != 0 &&
+                                         dolphin_webgl_enable_ext("EXT_depth_clamp") != 0;
+    g_webgl_clip_distance = g_backend_info.bSupportsDepthClamp &&
+                            dolphin_webgl_enable_ext("WEBGL_clip_cull_distance") != 0;
+    INFO_LOG_FMT(VIDEO, "WebGL depth clamp: {}, clip distances: {}",
+                 g_backend_info.bSupportsDepthClamp, g_webgl_clip_distance);
+#endif
 
     // GLES does not support logic op.
     g_backend_info.bSupportsLogicOp = false;

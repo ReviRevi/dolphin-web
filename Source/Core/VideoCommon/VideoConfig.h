@@ -156,6 +156,9 @@ struct BackendInfo
   bool bSupportsDepthClamp = false;  // Needed by VertexShaderGen, so must stay in VideoCommon
   bool bSupportsReversedDepthRange = false;
   bool bSupportsLogicOp = false;
+  // No logic ops or framebuffer fetch, but the backend gives pixel shaders a
+  // copy of the color target (FB_FETCH_VALUE) for draws that need it.
+  bool bLogicOpViaFramebufferCopy = false;
   bool bSupportsMultithreading = false;
   bool bSupportsGPUTextureDecoding = false;
   bool bSupportsST3CTextures = false;

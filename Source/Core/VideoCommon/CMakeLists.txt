@@ -293,3 +293,14 @@ if(MSVC)
   # Add precompiled header
   target_link_libraries(videocommon PRIVATE use_pch)
 endif()
+
+if(EMSCRIPTEN)
+  target_sources(videocommon PRIVATE VertexLoaderWasm.cpp VertexLoaderWasm.h)
+  # WebAssembly SIMD: lets the compiler vectorize texture decoding, hashing
+  # and vertex loops (all current browsers support it).
+  target_compile_options(videocommon PRIVATE -msimd128)
+  # xxhash.h includes the NEON compat header (SIMD128) inside extern "C" in
+  # C++, which breaks it: include it first, outside.
+  target_compile_definitions(videocommon PRIVATE XXH_VECTOR=0)
+  target_compile_options(videocommon PRIVATE "SHELL:-include arm_neon.h")
+endif()
